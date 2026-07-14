@@ -186,38 +186,55 @@ class _ShoppingScreenState extends State<ShoppingScreen>
   }
 
   // --- PROCESS THE QUICK ADD QUEUE FROM THE WIDGET ---
-  Future<void> _processPendingWidgetAdds() async {
-    final String? pendingJson = await HomeWidget.getWidgetData<String>(
-      'pending_adds',
-    );
+  Future<void> _processPendingWidgetActions() async {
+    bool needsUpdate = false;
 
-    if (pendingJson != null && pendingJson != '[]') {
+    final String? pendingAddsJson = await HomeWidget.getWidgetData<String>('pending_adds');
+    if (pendingAddsJson != null && pendingAddsJson != '[]') {
       try {
-        final List<dynamic> pendingList = jsonDecode(pendingJson);
+        final List<dynamic> pendingList = jsonDecode(pendingAddsJson);
         if (pendingList.isNotEmpty) {
-          setState(() {
-            for (var itemName in pendingList) {
-              // Generate a unique ID for the CRDT
-              final id =
-                  '${DateTime.now().millisecondsSinceEpoch}_${itemName.hashCode}';
-              final newItem = CrdtShoppingItem.create(
-                id,
-                itemName.toString().trim(),
-              );
-              _shoppingList.putItem(newItem);
-            }
-          });
-
-          // Clear the widget queue in SharedPreferences
+          for (var itemName in pendingList) {
+            final id = '${DateTime.now().millisecondsSinceEpoch}_${itemName.hashCode}';
+            final newItem = CrdtShoppingItem.create(id, itemName.toString().trim());
+            _shoppingList.putItem(newItem);
+          }
           await HomeWidget.saveWidgetData<String>('pending_adds', '[]');
-
-          // Save locally and push to Google Drive
-          await _saveLocalData();
-          await _syncWithDrive();
+          needsUpdate = true;
         }
-      } catch (e) {
-        debugPrint('Error parsing widget queue: $e');
-      }
+      } catch (e) { debugPrint('Error editing pending_adds: $e'); }
+    }
+
+    // 2. Processing edited items
+    final String? pendingEditsJson = await HomeWidget.getWidgetData<String>('pending_edits');
+    if (pendingEditsJson != null && pendingEditsJson != '[]') {
+      try {
+        final List<dynamic> pendingEdits = jsonDecode(pendingEditsJson);
+        if (pendingEdits.isNotEmpty) {
+          for (var edit in pendingEdits) {
+            final id = edit['id'];
+            final newName = edit['name'];
+            try {
+              final item = _shoppingList.visibleItems.firstWhere((e) => e.id == id);
+              if (item.name.value != newName) {
+                item.name = LwwRecord(
+                  value: newName,
+                  timestamp: DateTime.now().millisecondsSinceEpoch,
+                );
+              }
+            } catch (e) {} // Ignore if the item is not present
+          }
+          await HomeWidget.saveWidgetData<String>('pending_edits', '[]');
+          needsUpdate = true;
+        }
+      } catch (e) { debugPrint('Error parsing pending_edits: $e'); }
+    }
+
+    // Push to cloud if changes were made
+    if (needsUpdate) {
+      setState(() {});
+      await _saveLocalData();
+      await _syncWithDrive();
     }
   }
 
@@ -234,7 +251,7 @@ class _ShoppingScreenState extends State<ShoppingScreen>
     }
 
     // First, process the pending queue from the widget, if any
-    await _processPendingWidgetAdds();
+    await _processPendingWidgetActions();
     // First, process the pending queue from the widget, if any
     await _updateWidget();
   }
@@ -395,6 +412,44 @@ class _ShoppingScreenState extends State<ShoppingScreen>
     }
   }
 
+  Future<void> _editItem(CrdtShoppingItem item) async {
+    final TextEditingController editController = TextEditingController(text: item.name.value);
+    
+    final newName = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Edit'),
+        content: TextField(
+          controller: editController,
+          autofocus: true,
+          decoration: const InputDecoration(hintText: 'Item name'),
+          onSubmitted: (value) => Navigator.pop(context, value),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, editController.text),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+
+    if (newName != null && newName.trim().isNotEmpty && newName.trim() != item.name.value) {
+      setState(() {
+        item.name = LwwRecord(
+          value: newName.trim(),
+          timestamp: DateTime.now().millisecondsSinceEpoch,
+        );
+      });
+      await _saveLocalData();
+      await _syncWithDrive();
+    }
+  }
+
   void _deleteItem(CrdtShoppingItem item) {
     setState(() {
       final now = DateTime.now().millisecondsSinceEpoch;
@@ -528,22 +583,21 @@ class _ShoppingScreenState extends State<ShoppingScreen>
                           child: const Icon(Icons.delete, color: Colors.white),
                         ),
                         onDismissed: (direction) => _deleteItem(item),
-                        child: CheckboxListTile(
+                        child: ListTile(
+                          leading: Checkbox(
+                            value: item.isBought.value,
+                            onChanged: (value) => _toggleItem(item, value),
+                          ),
                           title: Text(
                             item.name.value,
                             style: TextStyle(
-                              decoration: item.isBought.value
-                                  ? TextDecoration.lineThrough
-                                  : null,
-                              color: item.isBought.value
-                                  ? Colors.grey
-                                  : Colors.black,
+                              decoration: item.isBought.value ? TextDecoration.lineThrough : null,
+                              color: item.isBought.value ? Colors.grey : Colors.black,
                             ),
                           ),
-                          value: item.isBought.value,
-                          onChanged: (value) => _toggleItem(item, value),
-                        ),
-                      );
+                          // Tapping on the item edits it
+                          onTap: () => _editItem(item),
+                        ),);
                     },
                   ),
           ),

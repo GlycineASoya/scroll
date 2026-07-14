@@ -73,10 +73,19 @@ class WidgetDataProvider(private val context: Context) : RemoteViewsService.Remo
             }
 
             // Attach the click handler (only if this is a real product, not a placeholder)
-            val fillInIntent = Intent().apply {
-                data = Uri.parse("scrollapp://toggle?id=$id")
+            val toggleIntent = Intent().apply {
+                data = android.net.Uri.Builder().scheme("scrollapp").authority("toggle")
+                    .appendQueryParameter("id", id).build()
             }
-            views.setOnClickFillInIntent(R.id.widget_item_row, fillInIntent)
+            views.setOnClickFillInIntent(R.id.widget_item_checkbox, toggleIntent)
+
+            // 2. Edit item
+            val editIntent = Intent().apply {
+                data = android.net.Uri.Builder().scheme("scrollapp").authority("edit")
+                    .appendQueryParameter("id", id)
+                    .appendQueryParameter("name", name).build()
+            }
+            views.setOnClickFillInIntent(R.id.widget_item_row, editIntent)
         }
 
         return views

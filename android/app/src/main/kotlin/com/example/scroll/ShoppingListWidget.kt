@@ -27,13 +27,10 @@ class ShoppingListWidget : HomeWidgetProvider() {
             views.setRemoteAdapter(R.id.widget_list_view, intent)
 
             // Using direct String Action instead of addressing the constant
-            val backgroundIntent = Intent(context, HomeWidgetBackgroundReceiver::class.java).apply {
-                action = "es.antonborri.home_widget.action.BACKGROUND"
-            }
-            
-            val pendingIntentTemplate = PendingIntent.getBroadcast(
+            val backgroundIntent = Intent(context, WidgetActionReceiver::class.java)
+            val pendingIntentTemplate = android.app.PendingIntent.getBroadcast(
                 context, 0, backgroundIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_MUTABLE
             )
             views.setPendingIntentTemplate(R.id.widget_list_view, pendingIntentTemplate)
 
