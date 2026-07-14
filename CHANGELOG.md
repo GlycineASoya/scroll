@@ -11,3 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Added CHANGELOG.md file
 - [issue-16](https://github.com/GlycineASoya/scroll/issues/16) Added item logic from the widget and the main app
+
+### Changed
+
+- [18](https://github.com/GlycineASoya/scroll/issues/18) Updated item displaying logic (first local, then synced)

@@ -5,9 +5,12 @@ import android.app.AlertDialog
 import android.appwidget.AppWidgetManager
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent // <-- ТОТ САМЫЙ ПРОПАВШИЙ ИМПОРТ
+import android.net.Uri
 import android.os.Bundle
 import android.widget.EditText
 import android.widget.LinearLayout
+import es.antonborri.home_widget.HomeWidgetBackgroundReceiver
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -21,7 +24,7 @@ class QuickAddActivity : Activity() {
         val context: Context = this
         val input = EditText(context).apply {
             hint = "What to buy?"
-            setText(editName ?: "")
+            setText(editName ?: "") 
             setSingleLine(true)
         }
         
@@ -40,7 +43,7 @@ class QuickAddActivity : Activity() {
                     if (editId != null) {
                         saveEditToWidgetAndPending(context, editId, text)
                     } else {
-                        saveItemToWidgetAndPending(context, text)
+                        saveItemToWidgetAndPending(context, text) 
                     }
                 }
                 finishAndRemoveTask()
@@ -85,7 +88,6 @@ class QuickAddActivity : Activity() {
     private fun saveEditToWidgetAndPending(context: Context, id: String, newName: String) {
         val prefs = context.getSharedPreferences("HomeWidgetPreferences", Context.MODE_PRIVATE)
         
-        // 1. Update view in the widget
         val jsonString = prefs.getString("list_data_json", "[]")
         val updatedArray = JSONArray()
         try {
@@ -93,13 +95,12 @@ class QuickAddActivity : Activity() {
             for (i in 0 until oldArray.length()) {
                 val item = oldArray.getJSONObject(i)
                 if (item.optString("id") == id) {
-                    item.put("name", newName) // Change name
+                    item.put("name", newName)
                 }
                 updatedArray.put(item)
             }
         } catch (e: Exception) { e.printStackTrace() }
 
-        // 2. Put to the Flutter queue
         val pendingString = prefs.getString("pending_edits", "[]")
         val pendingArray = try { JSONArray(pendingString) } catch (e: Exception) { JSONArray() }
         pendingArray.put(JSONObject().apply {
@@ -119,5 +120,12 @@ class QuickAddActivity : Activity() {
         val appWidgetManager = AppWidgetManager.getInstance(context)
         val thisWidget = ComponentName(context, ShoppingListWidget::class.java)
         appWidgetManager.notifyAppWidgetViewDataChanged(appWidgetManager.getAppWidgetIds(thisWidget), R.id.widget_list_view)
+
+        // Intent is imported
+        val syncIntent = Intent(context, HomeWidgetBackgroundReceiver::class.java).apply {
+            action = "es.antonborri.home_widget.action.BACKGROUND"
+            data = Uri.parse("scrollapp://sync_pending")
+        }
+        context.sendBroadcast(syncIntent)
     }
 }
