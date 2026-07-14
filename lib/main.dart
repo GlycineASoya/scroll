@@ -1,10 +1,26 @@
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'dart:convert';
+import 'dart:async';
 import 'package:home_widget/home_widget.dart';
+import 'package:workmanager/workmanager.dart';
 
 import 'models/crdt_models.dart';
 import 'services/google_drive_service.dart';
+
+// Unique task identifier for Workmanager
+const String syncTaskName = "com.example.scroll.periodicSync";
+
+@pragma('vm:entry-point')
+void callbackDispatcher() {
+  Workmanager().executeTask((taskName, inputData) async {
+    if (taskName == syncTaskName) {
+      debugPrint('🔄 WORKMANAGER: Running periodic background sync...');
+      await globalBackgroundSync();
+    }
+    return Future.value(true);
+  });
+}
 
 // --- BACKGROUND CLICK HANDLER FOR THE WIDGET ---
 Future<void> updateWidgetData(CrdtShoppingList list) async {
@@ -96,7 +112,9 @@ Future<void> globalBackgroundSync() async {
             );
             needsSave = true;
           }
-        } catch (e) {}
+        } catch (e) {
+          debugPrint('Item not found or already deleted: $e');
+        }
       }
       await HomeWidget.saveWidgetData<String>('pending_edits', '[]');
     } catch (e) {
@@ -127,12 +145,16 @@ Future<void> globalBackgroundSync() async {
         await updateWidgetData(list);
       }
 
-      // Отправляем финальный список в облако
       await driveService.uploadJson(fileName, list.toJson());
       debugPrint('✅ Success background sync');
     }
   } catch (e) {
-    debugPrint('❌ Error background sync: $e');
+    // Gracefully handle network disconnects without throwing scary errors
+    if (e.toString().contains('SocketException') || e.toString().contains('Failed host lookup')) {
+      debugPrint('⏳ No internet connection. Background sync postponed.');
+    } else {
+      debugPrint('❌ Error background sync: $e');
+    }
   }
 }
 
@@ -161,7 +183,9 @@ Future<void> interactiveCallback(Uri? uri) async {
             jsonEncode(list.toJson()),
           );
           await updateWidgetData(list);
-        } catch (e) {}
+        } catch (e) {
+          debugPrint('Item not found or already deleted: $e');
+        }
       }
     }
   }
@@ -171,7 +195,23 @@ Future<void> interactiveCallback(Uri? uri) async {
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
-  HomeWidget.registerBackgroundCallback(interactiveCallback);
+  HomeWidget.registerInteractivityCallback(interactiveCallback);
+
+  Workmanager().initialize(
+    callbackDispatcher,
+    isInDebugMode: true, 
+  );
+  
+  Workmanager().registerPeriodicTask(
+    "1",
+    syncTaskName,
+    frequency: const Duration(minutes: 15),
+    existingWorkPolicy: ExistingWorkPolicy.keep,
+    constraints: Constraints(
+      networkType: NetworkType.connected, 
+    ),
+  );
+
   runApp(const MyApp());
 }
 
@@ -211,6 +251,9 @@ class _ShoppingScreenState extends State<ShoppingScreen>
 
   late final String _fileName;
 
+  Timer? _syncTimer;
+  int _lastSyncTimestamp = 0;
+
   @override
   void initState() {
     super.initState();
@@ -233,6 +276,7 @@ class _ShoppingScreenState extends State<ShoppingScreen>
       setState(() {
         _isAuthenticated = true;
       });
+      _startPeriodicSync();
       // if restored - sync with the remote data
       await _syncWithDrive();
     }
@@ -240,6 +284,7 @@ class _ShoppingScreenState extends State<ShoppingScreen>
 
   @override
   void dispose() {
+    _stopPeriodicSync();
     WidgetsBinding.instance.removeObserver(this);
     _textController.dispose();
     super.dispose();
@@ -250,7 +295,30 @@ class _ShoppingScreenState extends State<ShoppingScreen>
     if (state == AppLifecycleState.resumed) {
       // When the app resumes, read checkbox changes and the pending add queue
       _loadLocalData();
+      _startPeriodicSync();
+    } else if (state == AppLifecycleState.paused) {
+      _stopPeriodicSync();
     }
+  }
+
+  // --- TIMER MANAGEMENT ---
+
+  void _startPeriodicSync() {
+    _stopPeriodicSync(); 
+    _syncTimer = Timer.periodic(const Duration(seconds: 30), (timer) async {
+      if (_isAuthenticated && !_isSyncing) {
+        final isNewer = await _driveService.isRemoteFileNewer(_fileName, _lastSyncTimestamp);
+        if (isNewer) {
+          debugPrint('🔄 Remote file changed on Google Drive, pulling updates...');
+          await _syncSilentlyAndReload();
+        }
+      }
+    });
+  }
+
+  void _stopPeriodicSync() {
+    _syncTimer?.cancel();
+    _syncTimer = null;
   }
 
   // --- WIDGET UPDATE LOGIC (FOR LISTVIEW) ---
@@ -258,7 +326,7 @@ class _ShoppingScreenState extends State<ShoppingScreen>
     await updateWidgetData(_shoppingList);
   }
 
-// --- LOCAL DATA CRUD ---
+  // --- LOCAL DATA CRUD ---
 
   Future<void> _loadLocalData() async {
     // Read and show local file
@@ -269,6 +337,7 @@ class _ShoppingScreenState extends State<ShoppingScreen>
     if (jsonString != null) {
       setState(() {
         _shoppingList = CrdtShoppingList.fromJson(jsonDecode(jsonString));
+        _lastSyncTimestamp = DateTime.now().millisecondsSinceEpoch;
       });
     }
     
@@ -296,6 +365,7 @@ class _ShoppingScreenState extends State<ShoppingScreen>
     if (jsonString != null && mounted) {
       setState(() {
         _shoppingList = CrdtShoppingList.fromJson(jsonDecode(jsonString));
+        _lastSyncTimestamp = DateTime.now().millisecondsSinceEpoch;
         _isSyncing = false; // Stop syncing progress bar
       });
     }
@@ -322,12 +392,14 @@ class _ShoppingScreenState extends State<ShoppingScreen>
     });
 
     if (success) {
+      _startPeriodicSync();
       await _syncWithDrive();
     }
   }
 
   Future<void> _signOut() async {
     await _driveService.signOut();
+    _stopPeriodicSync();
     setState(() {
       _isAuthenticated = false;
     });
@@ -350,6 +422,7 @@ class _ShoppingScreenState extends State<ShoppingScreen>
       }
 
       await _driveService.uploadJson(_fileName, _shoppingList.toJson());
+      _lastSyncTimestamp = DateTime.now().millisecondsSinceEpoch;
     } catch (e) {
       debugPrint('Sync error: $e');
     } finally {

@@ -233,4 +233,35 @@ class GoogleDriveService {
       return false;
     }
   }
+
+  // --- Check if remote file is newer than local ---
+  Future<bool> isRemoteFileNewer(String fileName, int localTimestamp) async {
+    try {
+      if (_driveApi == null) return false;
+
+      final fileList = await _driveApi!.files.list(
+        q: "name = '$fileName' and trashed = false",
+        spaces: 'appDataFolder',
+        $fields: 'files(id, modifiedTime)',
+      );
+
+      if (fileList.files == null || fileList.files!.isEmpty) {
+        return false;
+      }
+
+      final remoteFile = fileList.files!.first;
+      if (remoteFile.modifiedTime != null) {
+        final remoteTime = remoteFile.modifiedTime!.toUtc().millisecondsSinceEpoch;
+        return remoteTime > localTimestamp;
+      }
+    } catch (e) {
+      // Catch offline states silently
+      if (e.toString().contains('SocketException') || e.toString().contains('Failed host lookup')) {
+        debugPrint('⏳ Offline mode: skipping remote timestamp check.');
+      } else {
+        debugPrint('❌ Error checking remote file timestamp: $e');
+      }
+    }
+    return false;
+  }
 }
