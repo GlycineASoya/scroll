@@ -50,50 +50,123 @@ Future<void> updateWidgetData(CrdtShoppingList list) async {
   );
 }
 
+Future<void> globalBackgroundSync() async {
+  final prefs = await SharedPreferences.getInstance();
+  await prefs.reload();
+
+  String? jsonString = prefs.getString('crdt_shopping_list');
+  if (jsonString == null) return;
+
+  final list = CrdtShoppingList.fromJson(jsonDecode(jsonString));
+  bool needsSave = false;
+
+  // 1. Parsing add list
+  final String? pendingAddsJson = await HomeWidget.getWidgetData<String>(
+    'pending_adds',
+  );
+  if (pendingAddsJson != null && pendingAddsJson != '[]') {
+    try {
+      final List<dynamic> pendingList = jsonDecode(pendingAddsJson);
+      for (var itemName in pendingList) {
+        final id =
+            '${DateTime.now().millisecondsSinceEpoch}_${itemName.hashCode}';
+        list.putItem(CrdtShoppingItem.create(id, itemName.toString().trim()));
+      }
+      await HomeWidget.saveWidgetData<String>('pending_adds', '[]');
+      needsSave = true;
+    } catch (e) {
+      debugPrint('Error: $e');
+    }
+  }
+
+  // 2. Parsing edit list
+  final String? pendingEditsJson = await HomeWidget.getWidgetData<String>(
+    'pending_edits',
+  );
+  if (pendingEditsJson != null && pendingEditsJson != '[]') {
+    try {
+      final List<dynamic> pendingEdits = jsonDecode(pendingEditsJson);
+      for (var edit in pendingEdits) {
+        try {
+          final item = list.visibleItems.firstWhere((e) => e.id == edit['id']);
+          if (item.name.value != edit['name']) {
+            item.name = LwwRecord(
+              value: edit['name'],
+              timestamp: DateTime.now().millisecondsSinceEpoch,
+            );
+            needsSave = true;
+          }
+        } catch (e) {}
+      }
+      await HomeWidget.saveWidgetData<String>('pending_edits', '[]');
+    } catch (e) {
+      debugPrint('Error: $e');
+    }
+  }
+
+  // Save local file changes
+  if (needsSave) {
+    await prefs.setString('crdt_shopping_list', jsonEncode(list.toJson()));
+    await updateWidgetData(list);
+  }
+
+  // 3. Sync with GDrive
+  try {
+    final driveService = GoogleDriveService();
+    final restored = await driveService.restoreSession();
+
+    if (restored) {
+      final fileName = driveService.generateFileName('ScrollApp', 'Main List');
+      final remoteJson = await driveService.downloadJson(fileName);
+
+      if (remoteJson != null) {
+        final remoteList = CrdtShoppingList.fromJson(remoteJson);
+        list.merge(remoteList);
+
+        await prefs.setString('crdt_shopping_list', jsonEncode(list.toJson()));
+        await updateWidgetData(list);
+      }
+
+      // Отправляем финальный список в облако
+      await driveService.uploadJson(fileName, list.toJson());
+      debugPrint('✅ Success background sync');
+    }
+  } catch (e) {
+    debugPrint('❌ Error background sync: $e');
+  }
+}
+
 @pragma('vm:entry-point')
 Future<void> interactiveCallback(Uri? uri) async {
-  // Log to the console to verify that the isolate has started
-  debugPrint('✅ STATUS CHANGED AND WIDGET UPDATED');
+  debugPrint('✅ DART AWAKE: $uri');
 
   if (uri?.host == 'toggle') {
     final id = uri?.queryParameters['id'];
     if (id != null) {
       final prefs = await SharedPreferences.getInstance();
-
-      // CRITICALLY IMPORTANT: force the background process to reload the physical preferences file,
-      // otherwise it will use stale cached data from its own isolate!
       await prefs.reload();
-
       String? jsonString = prefs.getString('crdt_shopping_list');
 
       if (jsonString != null) {
         final list = CrdtShoppingList.fromJson(jsonDecode(jsonString));
-
         try {
           final item = list.visibleItems.firstWhere((e) => e.id == id);
-          final now = DateTime.now().millisecondsSinceEpoch;
-
-          // Toggle the status (bought/not bought)
           item.isBought = LwwRecord(
             value: !item.isBought.value,
-            timestamp: now,
+            timestamp: DateTime.now().millisecondsSinceEpoch,
           );
 
-          // Save the updated list
           await prefs.setString(
             'crdt_shopping_list',
             jsonEncode(list.toJson()),
           );
-
-          // Trigger the widget refresh
           await updateWidgetData(list);
-          debugPrint('✅ STATUS CHANGED AND WIDGET UPDATED');
-        } catch (e) {
-          debugPrint('❌ Error finding item: $e');
-        }
+        } catch (e) {}
       }
     }
   }
+
+  await globalBackgroundSync();
 }
 
 void main() {
@@ -185,75 +258,47 @@ class _ShoppingScreenState extends State<ShoppingScreen>
     await updateWidgetData(_shoppingList);
   }
 
-  // --- PROCESS THE QUICK ADD QUEUE FROM THE WIDGET ---
-  Future<void> _processPendingWidgetActions() async {
-    bool needsUpdate = false;
+// --- LOCAL DATA CRUD ---
 
-    final String? pendingAddsJson = await HomeWidget.getWidgetData<String>('pending_adds');
-    if (pendingAddsJson != null && pendingAddsJson != '[]') {
-      try {
-        final List<dynamic> pendingList = jsonDecode(pendingAddsJson);
-        if (pendingList.isNotEmpty) {
-          for (var itemName in pendingList) {
-            final id = '${DateTime.now().millisecondsSinceEpoch}_${itemName.hashCode}';
-            final newItem = CrdtShoppingItem.create(id, itemName.toString().trim());
-            _shoppingList.putItem(newItem);
-          }
-          await HomeWidget.saveWidgetData<String>('pending_adds', '[]');
-          needsUpdate = true;
-        }
-      } catch (e) { debugPrint('Error editing pending_adds: $e'); }
-    }
-
-    // 2. Processing edited items
-    final String? pendingEditsJson = await HomeWidget.getWidgetData<String>('pending_edits');
-    if (pendingEditsJson != null && pendingEditsJson != '[]') {
-      try {
-        final List<dynamic> pendingEdits = jsonDecode(pendingEditsJson);
-        if (pendingEdits.isNotEmpty) {
-          for (var edit in pendingEdits) {
-            final id = edit['id'];
-            final newName = edit['name'];
-            try {
-              final item = _shoppingList.visibleItems.firstWhere((e) => e.id == id);
-              if (item.name.value != newName) {
-                item.name = LwwRecord(
-                  value: newName,
-                  timestamp: DateTime.now().millisecondsSinceEpoch,
-                );
-              }
-            } catch (e) {} // Ignore if the item is not present
-          }
-          await HomeWidget.saveWidgetData<String>('pending_edits', '[]');
-          needsUpdate = true;
-        }
-      } catch (e) { debugPrint('Error parsing pending_edits: $e'); }
-    }
-
-    // Push to cloud if changes were made
-    if (needsUpdate) {
-      setState(() {});
-      await _saveLocalData();
-      await _syncWithDrive();
-    }
-  }
-
-  // --- LOCAL DATA CRUD ---
   Future<void> _loadLocalData() async {
+    // Read and show local file
     final prefs = await SharedPreferences.getInstance();
-    await prefs.reload();
-
+    await prefs.reload(); 
+    
     String? jsonString = prefs.getString('crdt_shopping_list');
     if (jsonString != null) {
       setState(() {
         _shoppingList = CrdtShoppingList.fromJson(jsonDecode(jsonString));
       });
     }
-
-    // First, process the pending queue from the widget, if any
-    await _processPendingWidgetActions();
-    // First, process the pending queue from the widget, if any
+    
     await _updateWidget();
+
+    // Do remote sync
+    _syncSilentlyAndReload();
+  }
+
+  // --- Background sync in the app ---
+  Future<void> _syncSilentlyAndReload() async {
+    if (!mounted) return;
+    
+    // Sync progress bar in App bar
+    setState(() => _isSyncing = true);
+    
+    // Global Sync
+    await globalBackgroundSync();
+    
+    // Read file after successful syncing from GDrive
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.reload(); 
+    String? jsonString = prefs.getString('crdt_shopping_list');
+    
+    if (jsonString != null && mounted) {
+      setState(() {
+        _shoppingList = CrdtShoppingList.fromJson(jsonDecode(jsonString));
+        _isSyncing = false; // Stop syncing progress bar
+      });
+    }
   }
 
   Future<void> _saveLocalData() async {
@@ -413,8 +458,10 @@ class _ShoppingScreenState extends State<ShoppingScreen>
   }
 
   Future<void> _editItem(CrdtShoppingItem item) async {
-    final TextEditingController editController = TextEditingController(text: item.name.value);
-    
+    final TextEditingController editController = TextEditingController(
+      text: item.name.value,
+    );
+
     final newName = await showDialog<String>(
       context: context,
       builder: (context) => AlertDialog(
@@ -438,7 +485,9 @@ class _ShoppingScreenState extends State<ShoppingScreen>
       ),
     );
 
-    if (newName != null && newName.trim().isNotEmpty && newName.trim() != item.name.value) {
+    if (newName != null &&
+        newName.trim().isNotEmpty &&
+        newName.trim() != item.name.value) {
       setState(() {
         item.name = LwwRecord(
           value: newName.trim(),
@@ -471,11 +520,17 @@ class _ShoppingScreenState extends State<ShoppingScreen>
   @override
   Widget build(BuildContext context) {
     // sort in the main application
-    final activeItems = _shoppingList.visibleItems.where((item) => !item.isBought.value).toList();
+    final activeItems = _shoppingList.visibleItems
+        .where((item) => !item.isBought.value)
+        .toList();
     activeItems.sort((a, b) => b.name.timestamp.compareTo(a.name.timestamp));
 
-    final boughtItems = _shoppingList.visibleItems.where((item) => item.isBought.value).toList();
-    boughtItems.sort((a, b) => b.isBought.timestamp.compareTo(a.isBought.timestamp));
+    final boughtItems = _shoppingList.visibleItems
+        .where((item) => item.isBought.value)
+        .toList();
+    boughtItems.sort(
+      (a, b) => b.isBought.timestamp.compareTo(a.isBought.timestamp),
+    );
 
     // Merging back
     final sortedVisibleItems = [...activeItems, ...boughtItems];
@@ -591,13 +646,18 @@ class _ShoppingScreenState extends State<ShoppingScreen>
                           title: Text(
                             item.name.value,
                             style: TextStyle(
-                              decoration: item.isBought.value ? TextDecoration.lineThrough : null,
-                              color: item.isBought.value ? Colors.grey : Colors.black,
+                              decoration: item.isBought.value
+                                  ? TextDecoration.lineThrough
+                                  : null,
+                              color: item.isBought.value
+                                  ? Colors.grey
+                                  : Colors.black,
                             ),
                           ),
                           // Tapping on the item edits it
                           onTap: () => _editItem(item),
-                        ),);
+                        ),
+                      );
                     },
                   ),
           ),
