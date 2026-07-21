@@ -1,14 +1,18 @@
+// lib/main.dart
+
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'dart:convert';
 import 'dart:async';
 import 'package:home_widget/home_widget.dart';
 import 'package:workmanager/workmanager.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_messaging/firebase_messaging.dart';
+import 'firebase_options.dart';
 
 import 'models/crdt_models.dart';
 import 'services/google_drive_service.dart';
 
-// Unique task identifier for Workmanager
 const String syncTaskName = "com.example.scroll.periodicSync";
 
 @pragma('vm:entry-point')
@@ -22,12 +26,9 @@ void callbackDispatcher() {
   });
 }
 
-// --- BACKGROUND CLICK HANDLER FOR THE WIDGET ---
 Future<void> updateWidgetData(CrdtShoppingList list) async {
   List<Map<String, dynamic>> widgetItems = [];
 
-  // 1. First, unpurchased items.
-  // Sort: at the top, the most recently added items (using the creation timestamp of the name).
   final activeItems = list.visibleItems
       .where((item) => !item.isBought.value)
       .toList();
@@ -41,8 +42,6 @@ Future<void> updateWidgetData(CrdtShoppingList list) async {
     });
   }
 
-  // 2. Then PURCHASED items.
-  // Sort: at the top, those whose purchase status was updated most recently (using the timestamp of the purchase status change).
   final boughtItems = list.visibleItems
       .where((item) => item.isBought.value)
       .toList();
@@ -71,12 +70,12 @@ Future<void> globalBackgroundSync() async {
   await prefs.reload();
 
   String? jsonString = prefs.getString('crdt_shopping_list');
-  if (jsonString == null) return;
+  final list = jsonString != null
+      ? CrdtShoppingList.fromJson(jsonDecode(jsonString))
+      : CrdtShoppingList();
 
-  final list = CrdtShoppingList.fromJson(jsonDecode(jsonString));
-  bool needsSave = false;
+  bool needsUpload = prefs.getBool('needs_remote_upload') ?? false;
 
-  // 1. Parsing add list
   final String? pendingAddsJson = await HomeWidget.getWidgetData<String>(
     'pending_adds',
   );
@@ -89,13 +88,12 @@ Future<void> globalBackgroundSync() async {
         list.putItem(CrdtShoppingItem.create(id, itemName.toString().trim()));
       }
       await HomeWidget.saveWidgetData<String>('pending_adds', '[]');
-      needsSave = true;
+      needsUpload = true;
     } catch (e) {
-      debugPrint('Error: $e');
+      debugPrint('Error parsing pending adds: $e');
     }
   }
 
-  // 2. Parsing edit list
   final String? pendingEditsJson = await HomeWidget.getWidgetData<String>(
     'pending_edits',
   );
@@ -110,7 +108,7 @@ Future<void> globalBackgroundSync() async {
               value: edit['name'],
               timestamp: DateTime.now().millisecondsSinceEpoch,
             );
-            needsSave = true;
+            needsUpload = true;
           }
         } catch (e) {
           debugPrint('Item not found or already deleted: $e');
@@ -118,40 +116,72 @@ Future<void> globalBackgroundSync() async {
       }
       await HomeWidget.saveWidgetData<String>('pending_edits', '[]');
     } catch (e) {
-      debugPrint('Error: $e');
+      debugPrint('Error parsing pending edits: $e');
     }
   }
 
-  // Save local file changes
-  if (needsSave) {
+  if (needsUpload) {
     await prefs.setString('crdt_shopping_list', jsonEncode(list.toJson()));
     await updateWidgetData(list);
   }
 
-  // 3. Sync with GDrive
   try {
     final driveService = GoogleDriveService();
     final restored = await driveService.restoreSession();
 
     if (restored) {
       final fileName = driveService.generateFileName('ScrollApp', 'Main List');
-      final remoteJson = await driveService.downloadJson(fileName);
 
-      if (remoteJson != null) {
-        final remoteList = CrdtShoppingList.fromJson(remoteJson);
-        list.merge(remoteList);
+      final remoteHash = await driveService.getFileHash(fileName);
+      final localHash = prefs.getString('last_synced_md5');
 
-        await prefs.setString('crdt_shopping_list', jsonEncode(list.toJson()));
-        await updateWidgetData(list);
+      bool remoteHasChanges = remoteHash != null && remoteHash != localHash;
+
+      if (!remoteHasChanges && !needsUpload) {
+        debugPrint('⚡ Hashes match. Everything is up to date. Skipping sync.');
+        return;
       }
 
-      await driveService.uploadJson(fileName, list.toJson());
+      if (remoteHasChanges) {
+        debugPrint('⬇️ Remote file changed. Downloading and merging...');
+        final remoteJson = await driveService.downloadJson(fileName);
+
+        if (remoteJson != null) {
+          final remoteList = CrdtShoppingList.fromJson(remoteJson);
+
+          final oldJson = jsonEncode(list.toJson());
+          list.merge(remoteList);
+          final newJson = jsonEncode(list.toJson());
+
+          if (oldJson != newJson) {
+            await prefs.setString('crdt_shopping_list', newJson);
+            await updateWidgetData(list);
+          }
+
+          if (newJson != jsonEncode(remoteList.toJson())) {
+            needsUpload = true;
+          } else {
+            await prefs.setString('last_synced_md5', remoteHash);
+          }
+        }
+      }
+
+      if (needsUpload) {
+        debugPrint('⬆️ Uploading merged list to Drive...');
+        final newHash = await driveService.uploadJson(fileName, list.toJson());
+
+        if (newHash != null) {
+          await prefs.setString('last_synced_md5', newHash);
+          await prefs.setBool('needs_remote_upload', false);
+        }
+      }
+
       debugPrint('✅ Success background sync');
     }
   } catch (e) {
-    // Gracefully handle network disconnects without throwing scary errors
-    if (e.toString().contains('SocketException') || e.toString().contains('Failed host lookup')) {
-      debugPrint('⏳ No internet connection. Background sync postponed.');
+    if (e.toString().contains('SocketException') ||
+        e.toString().contains('Failed host lookup')) {
+      debugPrint('⏳ Offline mode. Background sync postponed.');
     } else {
       debugPrint('❌ Error background sync: $e');
     }
@@ -182,6 +212,9 @@ Future<void> interactiveCallback(Uri? uri) async {
             'crdt_shopping_list',
             jsonEncode(list.toJson()),
           );
+
+          await prefs.setBool('needs_remote_upload', true);
+
           await updateWidgetData(list);
         } catch (e) {
           debugPrint('Item not found or already deleted: $e');
@@ -193,23 +226,26 @@ Future<void> interactiveCallback(Uri? uri) async {
   await globalBackgroundSync();
 }
 
-void main() {
+@pragma('vm:entry-point')
+Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
+  await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
+  debugPrint('📥 FCM PUSH RECEIVED (BACKGROUND): Checking hashes...');
+  await globalBackgroundSync();
+}
+
+void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
+  FirebaseMessaging.onBackgroundMessage(_firebaseMessagingBackgroundHandler);
   HomeWidget.registerInteractivityCallback(interactiveCallback);
 
-  Workmanager().initialize(
-    callbackDispatcher,
-    isInDebugMode: true, 
-  );
-  
+  Workmanager().initialize(callbackDispatcher, isInDebugMode: true);
   Workmanager().registerPeriodicTask(
     "1",
     syncTaskName,
-    frequency: const Duration(minutes: 15),
+    frequency: const Duration(minutes: 720),
     existingWorkPolicy: ExistingWorkPolicy.keep,
-    constraints: Constraints(
-      networkType: NetworkType.connected, 
-    ),
+    constraints: Constraints(networkType: NetworkType.connected),
   );
 
   runApp(const MyApp());
@@ -242,43 +278,37 @@ class _ShoppingScreenState extends State<ShoppingScreen>
     with WidgetsBindingObserver {
   final TextEditingController _textController = TextEditingController();
   CrdtShoppingList _shoppingList = CrdtShoppingList();
-
   final GoogleDriveService _driveService = GoogleDriveService();
 
   bool _isAuthenticated = false;
   bool _isSyncing = false;
   bool _isSharing = false;
-
   late final String _fileName;
-
   Timer? _syncTimer;
-  int _lastSyncTimestamp = 0;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _fileName = _driveService.generateFileName('ScrollApp', 'Main List');
-
-    // Run common initialization
     _initApp();
   }
 
-  // loading data on app start
   Future<void> _initApp() async {
-    // load local data
     await _loadLocalData();
-
-    // restore the session
     final restored = await _driveService.restoreSession();
 
     if (restored && mounted) {
-      setState(() {
-        _isAuthenticated = true;
+      setState(() => _isAuthenticated = true);
+      await FirebaseMessaging.instance.subscribeToTopic('family_shopping_list');
+
+      FirebaseMessaging.onMessage.listen((RemoteMessage message) {
+        debugPrint('👀 FCM PUSH RECEIVED (FOREGROUND): Checking hashes...');
+        _syncSilentlyAndReload();
       });
-      _startPeriodicSync();
-      // if restored - sync with the remote data
-      await _syncWithDrive();
+
+      await _syncSilentlyAndReload();
+      await _driveService.enablePushNotifications(_fileName);
     }
   }
 
@@ -293,7 +323,6 @@ class _ShoppingScreenState extends State<ShoppingScreen>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      // When the app resumes, read checkbox changes and the pending add queue
       _loadLocalData();
       _startPeriodicSync();
     } else if (state == AppLifecycleState.paused) {
@@ -301,17 +330,11 @@ class _ShoppingScreenState extends State<ShoppingScreen>
     }
   }
 
-  // --- TIMER MANAGEMENT ---
-
   void _startPeriodicSync() {
-    _stopPeriodicSync(); 
+    _stopPeriodicSync();
     _syncTimer = Timer.periodic(const Duration(seconds: 30), (timer) async {
       if (_isAuthenticated && !_isSyncing) {
-        final isNewer = await _driveService.isRemoteFileNewer(_fileName, _lastSyncTimestamp);
-        if (isNewer) {
-          debugPrint('🔄 Remote file changed on Google Drive, pulling updates...');
-          await _syncSilentlyAndReload();
-        }
+        _syncSilentlyAndReload();
       }
     });
   }
@@ -321,66 +344,48 @@ class _ShoppingScreenState extends State<ShoppingScreen>
     _syncTimer = null;
   }
 
-  // --- WIDGET UPDATE LOGIC (FOR LISTVIEW) ---
-  Future<void> _updateWidget() async {
-    await updateWidgetData(_shoppingList);
-  }
-
-  // --- LOCAL DATA CRUD ---
-
   Future<void> _loadLocalData() async {
-    // Read and show local file
     final prefs = await SharedPreferences.getInstance();
-    await prefs.reload(); 
-    
+    await prefs.reload();
     String? jsonString = prefs.getString('crdt_shopping_list');
     if (jsonString != null) {
       setState(() {
         _shoppingList = CrdtShoppingList.fromJson(jsonDecode(jsonString));
-        _lastSyncTimestamp = DateTime.now().millisecondsSinceEpoch;
       });
     }
-    
-    await _updateWidget();
-
-    // Do remote sync
-    _syncSilentlyAndReload();
+    await updateWidgetData(_shoppingList);
   }
 
-  // --- Background sync in the app ---
   Future<void> _syncSilentlyAndReload() async {
     if (!mounted) return;
-    
-    // Sync progress bar in App bar
     setState(() => _isSyncing = true);
-    
-    // Global Sync
-    await globalBackgroundSync();
-    
-    // Read file after successful syncing from GDrive
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.reload(); 
-    String? jsonString = prefs.getString('crdt_shopping_list');
-    
-    if (jsonString != null && mounted) {
-      setState(() {
-        _shoppingList = CrdtShoppingList.fromJson(jsonDecode(jsonString));
-        _lastSyncTimestamp = DateTime.now().millisecondsSinceEpoch;
-        _isSyncing = false; // Stop syncing progress bar
-      });
+
+    try {
+      await globalBackgroundSync();
+
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.reload();
+      String? jsonString = prefs.getString('crdt_shopping_list');
+
+      if (jsonString != null && mounted) {
+        setState(() {
+          _shoppingList = CrdtShoppingList.fromJson(jsonDecode(jsonString));
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _isSyncing = false);
     }
   }
 
-  Future<void> _saveLocalData() async {
+  Future<void> _commitLocalChange() async {
     final prefs = await SharedPreferences.getInstance();
     String jsonString = jsonEncode(_shoppingList.toJson());
     await prefs.setString('crdt_shopping_list', jsonString);
+    await updateWidgetData(_shoppingList);
 
-    // Update widget after every list save
-    await _updateWidget();
+    await prefs.setBool('needs_remote_upload', true);
+    _syncSilentlyAndReload();
   }
-
-  // --- AUTHZ and SYNC ---
 
   Future<void> _signIn() async {
     setState(() => _isSyncing = true);
@@ -393,44 +398,16 @@ class _ShoppingScreenState extends State<ShoppingScreen>
 
     if (success) {
       _startPeriodicSync();
-      await _syncWithDrive();
+      await _syncSilentlyAndReload();
     }
   }
 
   Future<void> _signOut() async {
+    await _driveService.stopPushNotifications();
     await _driveService.signOut();
     _stopPeriodicSync();
-    setState(() {
-      _isAuthenticated = false;
-    });
+    setState(() => _isAuthenticated = false);
   }
-
-  Future<void> _syncWithDrive() async {
-    if (!_isAuthenticated) return;
-
-    setState(() => _isSyncing = true);
-
-    try {
-      final remoteJson = await _driveService.downloadJson(_fileName);
-
-      if (remoteJson != null) {
-        final remoteList = CrdtShoppingList.fromJson(remoteJson);
-        setState(() {
-          _shoppingList.merge(remoteList);
-        });
-        await _saveLocalData();
-      }
-
-      await _driveService.uploadJson(_fileName, _shoppingList.toJson());
-      _lastSyncTimestamp = DateTime.now().millisecondsSinceEpoch;
-    } catch (e) {
-      debugPrint('Sync error: $e');
-    } finally {
-      setState(() => _isSyncing = false);
-    }
-  }
-
-  // --- SHARING ---
 
   Future<void> _shareList() async {
     if (!_isAuthenticated) return;
@@ -485,7 +462,6 @@ class _ShoppingScreenState extends State<ShoppingScreen>
       ),
     );
 
-    // Start sharing
     if (selectedEmail != null && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Sharing access with $selectedEmail...')),
@@ -495,7 +471,6 @@ class _ShoppingScreenState extends State<ShoppingScreen>
         _fileName,
         selectedEmail,
       );
-
       if (!mounted) return;
 
       if (success) {
@@ -516,7 +491,6 @@ class _ShoppingScreenState extends State<ShoppingScreen>
     }
   }
 
-  // --- UI ---
   void _addItem() {
     if (_textController.text.isNotEmpty) {
       setState(() {
@@ -525,8 +499,7 @@ class _ShoppingScreenState extends State<ShoppingScreen>
         _shoppingList.putItem(newItem);
       });
       _textController.clear();
-      _saveLocalData();
-      _syncWithDrive();
+      _commitLocalChange();
     }
   }
 
@@ -567,32 +540,32 @@ class _ShoppingScreenState extends State<ShoppingScreen>
           timestamp: DateTime.now().millisecondsSinceEpoch,
         );
       });
-      await _saveLocalData();
-      await _syncWithDrive();
+      _commitLocalChange();
     }
   }
 
   void _deleteItem(CrdtShoppingItem item) {
     setState(() {
-      final now = DateTime.now().millisecondsSinceEpoch;
-      item.isDeleted = LwwRecord(value: true, timestamp: now);
+      item.isDeleted = LwwRecord(
+        value: true,
+        timestamp: DateTime.now().millisecondsSinceEpoch,
+      );
     });
-    _saveLocalData();
-    _syncWithDrive();
+    _commitLocalChange();
   }
 
   void _toggleItem(CrdtShoppingItem item, bool? value) {
     setState(() {
-      final now = DateTime.now().millisecondsSinceEpoch;
-      item.isBought = LwwRecord(value: value ?? false, timestamp: now);
+      item.isBought = LwwRecord(
+        value: value ?? false,
+        timestamp: DateTime.now().millisecondsSinceEpoch,
+      );
     });
-    _saveLocalData();
-    _syncWithDrive();
+    _commitLocalChange();
   }
 
   @override
   Widget build(BuildContext context) {
-    // sort in the main application
     final activeItems = _shoppingList.visibleItems
         .where((item) => !item.isBought.value)
         .toList();
@@ -605,9 +578,7 @@ class _ShoppingScreenState extends State<ShoppingScreen>
       (a, b) => b.isBought.timestamp.compareTo(a.isBought.timestamp),
     );
 
-    // Merging back
     final sortedVisibleItems = [...activeItems, ...boughtItems];
-
     final isBusy = _isSyncing || _isSharing;
 
     return Scaffold(
@@ -615,7 +586,6 @@ class _ShoppingScreenState extends State<ShoppingScreen>
         title: const Text('Shopping list'),
         backgroundColor: Theme.of(context).colorScheme.inversePrimary,
         actions: [
-          // Sharing button (for logged users only)
           if (_isAuthenticated)
             IconButton(
               icon: _isSharing
@@ -629,10 +599,7 @@ class _ShoppingScreenState extends State<ShoppingScreen>
                     )
                   : const Icon(Icons.group_add),
               onPressed: isBusy ? null : _shareList,
-              tooltip: 'Share the list',
             ),
-
-          // Sync button
           if (_isAuthenticated)
             IconButton(
               icon: _isSyncing
@@ -645,15 +612,11 @@ class _ShoppingScreenState extends State<ShoppingScreen>
                       ),
                     )
                   : const Icon(Icons.sync),
-              onPressed: isBusy ? null : _syncWithDrive,
-              tooltip: 'Sync',
+              onPressed: isBusy ? null : _syncSilentlyAndReload,
             ),
-
-          // Login/Logout button
           IconButton(
             icon: Icon(_isAuthenticated ? Icons.logout : Icons.login),
             onPressed: isBusy ? null : (_isAuthenticated ? _signOut : _signIn),
-            tooltip: _isAuthenticated ? 'Logout' : 'Logout from Google',
           ),
         ],
       ),
@@ -670,7 +633,6 @@ class _ShoppingScreenState extends State<ShoppingScreen>
                 textAlign: TextAlign.center,
               ),
             ),
-
           Padding(
             padding: const EdgeInsets.all(16.0),
             child: Row(
@@ -693,7 +655,6 @@ class _ShoppingScreenState extends State<ShoppingScreen>
               ],
             ),
           ),
-
           Expanded(
             child: sortedVisibleItems.isEmpty
                 ? const Center(child: Text('Empty list'))
@@ -727,7 +688,6 @@ class _ShoppingScreenState extends State<ShoppingScreen>
                                   : Colors.black,
                             ),
                           ),
-                          // Tapping on the item edits it
                           onTap: () => _editItem(item),
                         ),
                       );
