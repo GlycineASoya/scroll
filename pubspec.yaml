@@ -41,6 +41,9 @@ dependencies:
   http: ^1.6.0
   home_widget: ^0.9.3
   workmanager: ^0.8.0
+  firebase_core: ^4.12.1
+  firebase_messaging: ^16.4.3
+  uuid: ^4.5.3
 
 dev_dependencies:
   flutter_test:
