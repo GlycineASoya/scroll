@@ -1,3 +1,5 @@
+// android/app/src/main/kotlin/com/example/scroll/WidgetActionReceiver.kt
+
 package com.example.scroll
 
 import android.content.BroadcastReceiver
@@ -18,6 +20,7 @@ class WidgetActionReceiver : BroadcastReceiver() {
             val editIntent = Intent(context, QuickAddActivity::class.java).apply {
                 putExtra("edit_id", uri.getQueryParameter("id"))
                 putExtra("edit_name", uri.getQueryParameter("name"))
+                putExtra("list_id", uri.getQueryParameter("listId"))
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             }
             context.startActivity(editIntent)

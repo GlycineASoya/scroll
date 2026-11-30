@@ -15,15 +15,16 @@ class ContactInfo {
   ContactInfo(this.name, this.email);
 }
 
+/// Asks for fresh auth headers on every request: access tokens expire after
+/// an hour, and google_sign_in refreshes them transparently.
 class GoogleAuthClient extends http.BaseClient {
-  final Map<String, String> _headers;
+  final Future<Map<String, String>> Function() _headers;
   final http.Client _client = http.Client();
-
   GoogleAuthClient(this._headers);
-
   @override
-  Future<http.StreamedResponse> send(http.BaseRequest request) {
-    return _client.send(request..headers.addAll(_headers));
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    request.headers.addAll(await _headers());
+    return _client.send(request);
   }
 }
 
@@ -32,6 +33,9 @@ class GoogleDriveService {
   static final GoogleDriveService _instance =
       GoogleDriveService._privateConstructor();
   factory GoogleDriveService() => _instance;
+
+  static const String _jsonMime = 'application/json';
+  static const String _watchesKey = 'drive_watches';
 
   final GoogleSignIn _googleSignIn = GoogleSignIn(
     scopes: [
@@ -44,22 +48,24 @@ class GoogleDriveService {
   drive.DriveApi? _driveApi;
   people.PeopleServiceApi? _peopleApi;
 
-  String generateFileName(String appName, String listName) {
-    final safeListName = listName.replaceAll(' ', '_');
-    return '${appName}_$safeListName.json';
+  GoogleSignInAccount? get currentUser => _currentUser;
+
+  /// Escapes a value for use inside a single-quoted Drive query string.
+  static String _q(String value) =>
+      value.replaceAll(r'\', r'\\').replaceAll("'", r"\'");
+
+  void _initApis(GoogleSignInAccount user) {
+    _currentUser = user;
+    final client = GoogleAuthClient(() => user.authHeaders);
+    _driveApi = drive.DriveApi(client);
+    _peopleApi = people.PeopleServiceApi(client);
   }
 
   Future<bool> signIn() async {
     try {
-      _currentUser = await _googleSignIn.signIn();
-      if (_currentUser == null) return false;
-
-      final headers = await _currentUser!.authHeaders;
-      final authenticateClient = GoogleAuthClient(headers);
-
-      _driveApi = drive.DriveApi(authenticateClient);
-      _peopleApi = people.PeopleServiceApi(authenticateClient);
-
+      final user = await _googleSignIn.signIn();
+      if (user == null) return false;
+      _initApis(user);
       return true;
     } catch (e) {
       debugPrint('AUTHZ error: $e');
@@ -69,20 +75,11 @@ class GoogleDriveService {
   }
 
   Future<bool> restoreSession() async {
-    if (_currentUser != null && _driveApi != null) {
-      return true;
-    }
-
+    if (_currentUser != null && _driveApi != null) return true;
     try {
-      _currentUser = await _googleSignIn.signInSilently();
-      if (_currentUser == null) return false;
-
-      final headers = await _currentUser!.authHeaders;
-      final authenticateClient = GoogleAuthClient(headers);
-
-      _driveApi = drive.DriveApi(authenticateClient);
-      _peopleApi = people.PeopleServiceApi(authenticateClient);
-
+      final user = await _googleSignIn.signInSilently();
+      if (user == null) return false;
+      _initApis(user);
       return true;
     } catch (e) {
       debugPrint('Failed silent sign-in: $e');
@@ -91,6 +88,7 @@ class GoogleDriveService {
   }
 
   Future<void> signOut() async {
+    await stopAllWatches();
     try {
       await _googleSignIn.disconnect();
     } catch (e) {
@@ -101,76 +99,74 @@ class GoogleDriveService {
     _peopleApi = null;
   }
 
-  GoogleSignInAccount? get currentUser => _currentUser;
+  // ---------------------------------------------------------------------------
+  // Files (addressed by Drive file id)
+  // ---------------------------------------------------------------------------
 
-  Future<String?> _getFileId(String targetFileName) async {
+  /// All app files visible to the user (own and shared, including trashed).
+  /// Returns null on any error, so callers never mistake a network failure
+  /// for "there are no files".
+  Future<List<drive.File>?> listAppFiles(String appName) async {
     if (_driveApi == null) return null;
     try {
-      final fileList = await _driveApi!.files.list(
-        q: "name = '$targetFileName' and trashed = false",
-        spaces: 'drive',
-      );
-      if (fileList.files != null && fileList.files!.isNotEmpty) {
-        return fileList.files!.first.id;
-      }
+      final result = <drive.File>[];
+      String? pageToken;
+      do {
+        final page = await _driveApi!.files.list(
+          q: "name contains '${_q(appName)}_' and mimeType = '$_jsonMime'",
+          $fields:
+              'nextPageToken, files(id, name, md5Checksum, trashed, ownedByMe)',
+          pageSize: 1000,
+          pageToken: pageToken,
+        );
+        result.addAll(page.files ?? const []);
+        pageToken = page.nextPageToken;
+      } while (pageToken != null);
+      return result;
     } catch (e) {
-      debugPrint('Search file error: $e');
+      debugPrint('Error listing app files: $e');
+      return null;
     }
-    return null;
   }
 
-  Future<String?> getFileHash(String targetFileName) async {
-    if (_driveApi == null) return null;
-    try {
-      final fileList = await _driveApi!.files.list(
-        q: "name = '$targetFileName' and trashed = false",
-        spaces: 'drive',
-        $fields: 'files(id, md5Checksum)',
-      );
-
-      if (fileList.files != null && fileList.files!.isNotEmpty) {
-        return fileList.files!.first.md5Checksum;
-      }
-    } catch (e) {
-      if (!e.toString().contains('SocketException')) {
-        debugPrint('Hash fetch error: $e');
-      }
-    }
-    return null;
+  drive.Media _media(Map<String, dynamic> json) {
+    final bytes = utf8.encode(jsonEncode(json));
+    return drive.Media(Stream.value(bytes), bytes.length);
   }
 
-  Future<String?> uploadJson(
-    String targetFileName,
-    Map<String, dynamic> jsonData,
+  /// Creates a new file. Returns it with `id` and `md5Checksum`, or null.
+  Future<drive.File?> createJsonFile(
+    String name,
+    Map<String, dynamic> json,
   ) async {
     if (_driveApi == null) return null;
     try {
-      final String jsonString = jsonEncode(jsonData);
-      final List<int> bytes = utf8.encode(jsonString);
-      final stream = Future.value(bytes).asStream();
+      return await _driveApi!.files.create(
+        drive.File()
+          ..name = name
+          ..mimeType = _jsonMime,
+        uploadMedia: _media(json),
+        $fields: 'id, md5Checksum',
+      );
+    } catch (e) {
+      debugPrint('File creating error: $e');
+      return null;
+    }
+  }
 
-      final media = drive.Media(stream, bytes.length);
-      final fileId = await _getFileId(targetFileName);
-
-      drive.File result;
-
-      // add md5Checksum request ($fields)
-      if (fileId == null) {
-        var driveFile = drive.File()..name = targetFileName;
-        result = await _driveApi!.files.create(
-          driveFile,
-          uploadMedia: media,
-          $fields: 'id, md5Checksum',
-        );
-      } else {
-        var driveFile = drive.File();
-        result = await _driveApi!.files.update(
-          driveFile,
-          fileId,
-          uploadMedia: media,
-          $fields: 'id, md5Checksum',
-        );
-      }
+  /// Overwrites the file content. Returns the new md5, or null on error.
+  Future<String?> updateJsonFile(
+    String fileId,
+    Map<String, dynamic> json,
+  ) async {
+    if (_driveApi == null) return null;
+    try {
+      final result = await _driveApi!.files.update(
+        drive.File(),
+        fileId,
+        uploadMedia: _media(json),
+        $fields: 'id, md5Checksum',
+      );
       return result.md5Checksum;
     } catch (e) {
       debugPrint('File uploading error: $e');
@@ -178,31 +174,57 @@ class GoogleDriveService {
     }
   }
 
-  Future<Map<String, dynamic>?> downloadJson(String targetFileName) async {
+  Future<Map<String, dynamic>?> downloadJsonFile(String fileId) async {
     if (_driveApi == null) return null;
     try {
-      final fileId = await _getFileId(targetFileName);
-      if (fileId == null) return null;
-
       final response =
           await _driveApi!.files.get(
                 fileId,
                 downloadOptions: drive.DownloadOptions.fullMedia,
               )
               as drive.Media;
-
-      final List<int> dataStore = [];
-      await response.stream.forEach((data) {
-        dataStore.addAll(data);
-      });
-
-      final jsonString = utf8.decode(dataStore);
-      return jsonDecode(jsonString);
+      final bytes = <int>[];
+      await response.stream.forEach(bytes.addAll);
+      return jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
     } catch (e) {
       debugPrint('File downloading error: $e');
       return null;
     }
   }
+
+  Future<bool> setTrashed(String fileId, bool trashed) async {
+    if (_driveApi == null) return false;
+    try {
+      await _driveApi!.files.update(drive.File()..trashed = trashed, fileId);
+      return true;
+    } catch (e) {
+      debugPrint('Error setting trashed=$trashed: $e');
+      return false;
+    }
+  }
+
+  Future<bool> shareFile(String fileId, String emailAddress) async {
+    if (_driveApi == null) return false;
+    try {
+      await _driveApi!.permissions.create(
+        drive.Permission(
+          type: 'user',
+          role: 'writer',
+          emailAddress: emailAddress,
+        ),
+        fileId,
+        sendNotificationEmail: false,
+      );
+      return true;
+    } catch (e) {
+      debugPrint('Share error: $e');
+      return false;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Contacts
+  // ---------------------------------------------------------------------------
 
   Future<List<ContactInfo>> getContacts() async {
     if (_peopleApi == null) return [];
@@ -212,7 +234,6 @@ class GoogleDriveService {
         personFields: 'emailAddresses,names',
         pageSize: 1000,
       );
-
       final List<ContactInfo> contacts = [];
       if (response.connections != null) {
         for (var person in response.connections!) {
@@ -226,127 +247,123 @@ class GoogleDriveService {
       }
       return contacts;
     } catch (e) {
-      debugPrint('Error: $e');
       return [];
     }
   }
 
-  Future<bool> shareFileWithUser(
-    String targetFileName,
-    String emailAddress,
-  ) async {
-    if (_driveApi == null) return false;
+  // ---------------------------------------------------------------------------
+  // Push: Drive watch channels (one per list file)
+  // ---------------------------------------------------------------------------
 
+  /// Makes sure exactly [fileIds] are watched: starts missing or soon-to-expire
+  /// channels and stops channels for files no longer in the set.
+  Future<void> syncWatches(Set<String> fileIds) async {
+    if (_driveApi == null) return;
+    const baseUrl = String.fromEnvironment('WEBHOOK_BASE_URL');
+    if (baseUrl.isEmpty) return;
+    const secretToken = String.fromEnvironment('WEBHOOK_SECRET');
+    const webhookPath = String.fromEnvironment(
+      'WEBHOOK_PATH',
+      defaultValue: '/webhook',
+    );
+
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.reload();
+    await _stopLegacyWatch(prefs);
+    final watches = _decodeWatches(prefs.getString(_watchesKey));
+    final now = DateTime.now().millisecondsSinceEpoch;
+
+    for (final fileId in watches.keys.toList()) {
+      if (!fileIds.contains(fileId)) {
+        await _stopChannel(watches.remove(fileId)!);
+      }
+    }
+
+    for (final fileId in fileIds) {
+      final existing = watches[fileId];
+      final expiration = existing?['expiration'] as int? ?? 0;
+      if (expiration > now + const Duration(days: 1).inMilliseconds) continue;
+      if (existing != null) await _stopChannel(existing);
+      watches.remove(fileId);
+
+      try {
+        final channelId = const Uuid().v4();
+        final response = await _driveApi!.files.watch(
+          drive.Channel(
+            id: channelId,
+            type: 'web_hook',
+            address: '$baseUrl$webhookPath',
+            token: secretToken,
+          ),
+          fileId,
+        );
+        if (response.resourceId == null) continue;
+        watches[fileId] = {
+          'channelId': channelId,
+          'resourceId': response.resourceId,
+          'expiration':
+              int.tryParse(response.expiration ?? '') ??
+              now + const Duration(days: 6).inMilliseconds,
+        };
+      } catch (e) {
+        debugPrint('❌ Error enabling Drive Watch for $fileId: $e');
+        // No channel; retry in about an hour instead of on every sync.
+        watches[fileId] = {
+          'expiration':
+              now +
+              const Duration(days: 1).inMilliseconds +
+              const Duration(hours: 1).inMilliseconds,
+        };
+      }
+    }
+
+    await prefs.setString(_watchesKey, jsonEncode(watches));
+  }
+
+  Future<void> stopAllWatches() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.reload();
+    await _stopLegacyWatch(prefs);
+    final watches = _decodeWatches(prefs.getString(_watchesKey));
+    for (final w in watches.values) {
+      await _stopChannel(w);
+    }
+    await prefs.remove(_watchesKey);
+  }
+
+  Map<String, Map<String, dynamic>> _decodeWatches(String? json) {
+    if (json == null) return {};
     try {
-      final fileId = await _getFileId(targetFileName);
-      if (fileId == null) return false;
-
-      final permission = drive.Permission(
-        type: 'user',
-        role: 'writer',
-        emailAddress: emailAddress,
+      return (jsonDecode(json) as Map<String, dynamic>).map(
+        (k, v) => MapEntry(k, Map<String, dynamic>.from(v as Map)),
       );
-
-      await _driveApi!.permissions.create(
-        permission,
-        fileId,
-        sendNotificationEmail: false,
-      );
-      return true;
-    } catch (e) {
-      debugPrint('File sharing error: $e');
-      return false;
+    } catch (_) {
+      return {};
     }
   }
 
-  Future<void> enablePushNotifications(String fileName) async {
+  Future<void> _stopChannel(Map<String, dynamic> watch) async {
+    final channelId = watch['channelId'] as String?;
+    final resourceId = watch['resourceId'] as String?;
+    if (_driveApi == null || channelId == null || resourceId == null) return;
     try {
-      if (_driveApi == null) return;
-
-      final prefs = await SharedPreferences.getInstance();
-      final expirationStr = prefs.getString('drive_watch_expiration');
-      final now = DateTime.now().millisecondsSinceEpoch;
-
-      if (expirationStr != null) {
-        final expiration = int.tryParse(expirationStr) ?? 0;
-        if (expiration > now + 86400000) {
-          debugPrint(
-            '👀 Drive Watch is still active. Skipping new subscription.',
-          );
-          return;
-        }
-      }
-
-      final fileList = await _driveApi!.files.list(
-        q: "name = '$fileName' and trashed = false",
-        spaces: 'drive',
-        $fields: 'files(id)',
+      await _driveApi!.channels.stop(
+        drive.Channel(id: channelId, resourceId: resourceId),
       );
-
-      if (fileList.files == null || fileList.files!.isEmpty) return;
-      final fileId = fileList.files!.first.id!;
-
-      final channelId = const Uuid().v4();
-
-      const secretToken = String.fromEnvironment('WEBHOOK_SECRET');
-      const baseUrl = String.fromEnvironment('WEBHOOK_BASE_URL');
-      const webhookPath = String.fromEnvironment(
-        'WEBHOOK_PATH',
-        defaultValue: '/webhook',
-      );
-      final webhookUrl = '$baseUrl$webhookPath';
-
-      final request = drive.Channel(
-        id: channelId,
-        type: 'web_hook',
-        address: webhookUrl,
-        token: secretToken,
-      );
-
-      final response = await _driveApi!.files.watch(request, fileId);
-
-      if (response.resourceId != null) {
-        await prefs.setString('drive_channel_id', channelId);
-        await prefs.setString('drive_resource_id', response.resourceId!);
-      }
-
-      if (response.expiration != null) {
-        await prefs.setString('drive_watch_expiration', response.expiration!);
-        debugPrint(
-          '👀 Google Drive Watch enabled until: ${DateTime.fromMillisecondsSinceEpoch(int.parse(response.expiration!))}',
-        );
-      } else {
-        await prefs.setString(
-          'drive_watch_expiration',
-          (now + 6 * 24 * 60 * 60 * 1000).toString(),
-        );
-        debugPrint('👀 Google Drive Watch enabled (manual 6 days expiration).');
-      }
-    } catch (e) {
-      debugPrint('❌ Error enabling Drive Watch: $e');
-    }
-  }
-
-  Future<void> stopPushNotifications() async {
-    try {
-      if (_driveApi == null) return;
-
-      final prefs = await SharedPreferences.getInstance();
-      final channelId = prefs.getString('drive_channel_id');
-      final resourceId = prefs.getString('drive_resource_id');
-
-      if (channelId != null && resourceId != null) {
-        final channel = drive.Channel(id: channelId, resourceId: resourceId);
-
-        await _driveApi!.channels.stop(channel);
-        debugPrint('🛑 Google Drive Watch successfully stopped.');
-      }
-
-      await prefs.remove('drive_channel_id');
-      await prefs.remove('drive_resource_id');
-      await prefs.remove('drive_watch_expiration');
     } catch (e) {
       debugPrint('❌ Error stopping Drive Watch: $e');
     }
+  }
+
+  /// The previous version kept a single channel under separate keys.
+  Future<void> _stopLegacyWatch(SharedPreferences prefs) async {
+    final channelId = prefs.getString('drive_channel_id');
+    final resourceId = prefs.getString('drive_resource_id');
+    if (channelId != null && resourceId != null) {
+      await _stopChannel({'channelId': channelId, 'resourceId': resourceId});
+    }
+    await prefs.remove('drive_channel_id');
+    await prefs.remove('drive_resource_id');
+    await prefs.remove('drive_watch_expiration');
   }
 }

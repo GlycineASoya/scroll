@@ -1,240 +1,124 @@
 // lib/main.dart
 
-import 'package:flutter/material.dart';
-import 'package:shared_preferences/shared_preferences.dart';
-import 'dart:convert';
 import 'dart:async';
-import 'package:home_widget/home_widget.dart';
-import 'package:workmanager/workmanager.dart';
+
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
-import 'firebase_options.dart';
+import 'package:flutter/material.dart';
+import 'package:home_widget/home_widget.dart';
+import 'package:uuid/uuid.dart';
+import 'package:workmanager/workmanager.dart';
 
+import 'firebase_options.dart';
 import 'models/crdt_models.dart';
+import 'models/list_entry.dart';
 import 'services/google_drive_service.dart';
+import 'services/list_repository.dart';
+import 'services/sync_service.dart';
+import 'sync_queue.dart';
 
 const String syncTaskName = "com.example.scroll.periodicSync";
+const String _fcmTopic = 'family_shopping_list';
 
 @pragma('vm:entry-point')
 void callbackDispatcher() {
   Workmanager().executeTask((taskName, inputData) async {
     if (taskName == syncTaskName) {
-      debugPrint('🔄 WORKMANAGER: Running periodic background sync...');
-      await globalBackgroundSync();
+      await SyncService.instance.syncAll();
     }
     return Future.value(true);
   });
 }
 
-Future<void> updateWidgetData(CrdtShoppingList list) async {
-  List<Map<String, dynamic>> widgetItems = [];
+/// Tells the open app (if any) that a background isolate changed local data.
+Future<void> _notifyApp(String listId, String action) => SyncQueue.pushEvent(
+  SyncEvent(
+    id: DateTime.now().millisecondsSinceEpoch.toString(),
+    sender: 'background',
+    listId: listId,
+    action: action,
+    timestamp: DateTime.now().millisecondsSinceEpoch,
+  ),
+);
 
-  final activeItems = list.visibleItems
-      .where((item) => !item.isBought.value)
-      .toList();
-  activeItems.sort((a, b) => b.name.timestamp.compareTo(a.name.timestamp));
-
-  for (var item in activeItems) {
-    widgetItems.add({
-      'id': item.id,
-      'name': item.name.value,
-      'isBought': false,
-    });
-  }
-
-  final boughtItems = list.visibleItems
-      .where((item) => item.isBought.value)
-      .toList();
-  boughtItems.sort(
-    (a, b) => b.isBought.timestamp.compareTo(a.isBought.timestamp),
-  );
-
-  for (var item in boughtItems) {
-    widgetItems.add({'id': item.id, 'name': item.name.value, 'isBought': true});
-  }
-
-  if (widgetItems.isEmpty) {
-    widgetItems.add({'id': 'empty', 'name': 'Empty list', 'isBought': false});
-  }
-
-  final jsonString = jsonEncode(widgetItems);
-  await HomeWidget.saveWidgetData<String>('list_data_json', jsonString);
-  await HomeWidget.updateWidget(
-    name: 'ShoppingListWidget',
-    androidName: 'ShoppingListWidget',
-  );
-}
-
-Future<void> globalBackgroundSync() async {
-  final prefs = await SharedPreferences.getInstance();
-  await prefs.reload();
-
-  String? jsonString = prefs.getString('crdt_shopping_list');
-  final list = jsonString != null
-      ? CrdtShoppingList.fromJson(jsonDecode(jsonString))
-      : CrdtShoppingList();
-
-  bool needsUpload = prefs.getBool('needs_remote_upload') ?? false;
-
-  final String? pendingAddsJson = await HomeWidget.getWidgetData<String>(
-    'pending_adds',
-  );
-  if (pendingAddsJson != null && pendingAddsJson != '[]') {
-    try {
-      final List<dynamic> pendingList = jsonDecode(pendingAddsJson);
-      for (var itemName in pendingList) {
-        final id =
-            '${DateTime.now().millisecondsSinceEpoch}_${itemName.hashCode}';
-        list.putItem(CrdtShoppingItem.create(id, itemName.toString().trim()));
-      }
-      await HomeWidget.saveWidgetData<String>('pending_adds', '[]');
-      needsUpload = true;
-    } catch (e) {
-      debugPrint('Error parsing pending adds: $e');
-    }
-  }
-
-  final String? pendingEditsJson = await HomeWidget.getWidgetData<String>(
-    'pending_edits',
-  );
-  if (pendingEditsJson != null && pendingEditsJson != '[]') {
-    try {
-      final List<dynamic> pendingEdits = jsonDecode(pendingEditsJson);
-      for (var edit in pendingEdits) {
-        try {
-          final item = list.visibleItems.firstWhere((e) => e.id == edit['id']);
-          if (item.name.value != edit['name']) {
-            item.name = LwwRecord(
-              value: edit['name'],
-              timestamp: DateTime.now().millisecondsSinceEpoch,
-            );
-            needsUpload = true;
-          }
-        } catch (e) {
-          debugPrint('Item not found or already deleted: $e');
-        }
-      }
-      await HomeWidget.saveWidgetData<String>('pending_edits', '[]');
-    } catch (e) {
-      debugPrint('Error parsing pending edits: $e');
-    }
-  }
-
-  if (needsUpload) {
-    await prefs.setString('crdt_shopping_list', jsonEncode(list.toJson()));
-    await updateWidgetData(list);
-  }
-
-  try {
-    final driveService = GoogleDriveService();
-    final restored = await driveService.restoreSession();
-
-    if (restored) {
-      final fileName = driveService.generateFileName('ScrollApp', 'Main List');
-
-      final remoteHash = await driveService.getFileHash(fileName);
-      final localHash = prefs.getString('last_synced_md5');
-
-      bool remoteHasChanges = remoteHash != null && remoteHash != localHash;
-
-      if (!remoteHasChanges && !needsUpload) {
-        debugPrint('⚡ Hashes match. Everything is up to date. Skipping sync.');
-        return;
-      }
-
-      if (remoteHasChanges) {
-        debugPrint('⬇️ Remote file changed. Downloading and merging...');
-        final remoteJson = await driveService.downloadJson(fileName);
-
-        if (remoteJson != null) {
-          final remoteList = CrdtShoppingList.fromJson(remoteJson);
-
-          final oldJson = jsonEncode(list.toJson());
-          list.merge(remoteList);
-          final newJson = jsonEncode(list.toJson());
-
-          if (oldJson != newJson) {
-            await prefs.setString('crdt_shopping_list', newJson);
-            await updateWidgetData(list);
-          }
-
-          if (newJson != jsonEncode(remoteList.toJson())) {
-            needsUpload = true;
-          } else {
-            await prefs.setString('last_synced_md5', remoteHash);
-          }
-        }
-      }
-
-      if (needsUpload) {
-        debugPrint('⬆️ Uploading merged list to Drive...');
-        final newHash = await driveService.uploadJson(fileName, list.toJson());
-
-        if (newHash != null) {
-          await prefs.setString('last_synced_md5', newHash);
-          await prefs.setBool('needs_remote_upload', false);
-        }
-      }
-
-      debugPrint('✅ Success background sync');
-    }
-  } catch (e) {
-    if (e.toString().contains('SocketException') ||
-        e.toString().contains('Failed host lookup')) {
-      debugPrint('⏳ Offline mode. Background sync postponed.');
-    } else {
-      debugPrint('❌ Error background sync: $e');
-    }
-  }
-}
-
+/// Actions coming from the home screen widget (runs in a background isolate).
 @pragma('vm:entry-point')
 Future<void> interactiveCallback(Uri? uri) async {
   debugPrint('✅ DART AWAKE: $uri');
+  if (uri == null) return;
 
-  if (uri?.host == 'toggle') {
-    final id = uri?.queryParameters['id'];
-    if (id != null) {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.reload();
-      String? jsonString = prefs.getString('crdt_shopping_list');
+  final repo = ListRepository();
+  final id = uri.queryParameters['id'];
 
-      if (jsonString != null) {
-        final list = CrdtShoppingList.fromJson(jsonDecode(jsonString));
-        try {
-          final item = list.visibleItems.firstWhere((e) => e.id == id);
-          item.isBought = LwwRecord(
-            value: !item.isBought.value,
-            timestamp: DateTime.now().millisecondsSinceEpoch,
-          );
-
-          await prefs.setString(
-            'crdt_shopping_list',
-            jsonEncode(list.toJson()),
-          );
-
-          await prefs.setBool('needs_remote_upload', true);
-
-          await updateWidgetData(list);
-        } catch (e) {
-          debugPrint('Item not found or already deleted: $e');
-        }
-      }
-    }
+  // Items quick-added from the widget must be applied before anything
+  // re-publishes the widget data, or they would briefly disappear from it.
+  if (await repo.applyPendingWidgetOps()) {
+    await repo.publishToWidget();
+    await _notifyApp('lists_meta', 'sync_pending');
   }
 
-  await globalBackgroundSync();
+  switch (uri.host) {
+    case 'switch_list':
+      if (id == null) return;
+      await repo.setActiveListId(id);
+      await repo.publishToWidget();
+      await _notifyApp('lists_meta', 'switch_list');
+
+    case 'trash_list':
+      if (id == null) return;
+      await repo.trashList(id);
+      await repo.publishToWidget();
+      await _notifyApp('lists_meta', 'trash_list');
+
+    case 'restore_list':
+      if (id == null) return;
+      await repo.restoreList(id);
+      await repo.publishToWidget();
+      await _notifyApp('lists_meta', 'restore_list');
+
+    case 'unsubscribe_list':
+      if (id == null) return;
+      await repo.hideList(id);
+      await repo.publishToWidget();
+      await _notifyApp('lists_meta', 'unsubscribe_list');
+
+    case 'toggle':
+      if (id == null) return;
+      final listId =
+          uri.queryParameters['listId'] ?? await repo.getActiveListId();
+      await repo.updateList(listId, (list) {
+        final item = list.items[id];
+        if (item == null || item.isDeleted.value) return false;
+        item.isBought = LwwRecord(
+          value: !item.isBought.value,
+          timestamp: DateTime.now().millisecondsSinceEpoch,
+        );
+        return true;
+      });
+      await repo.publishToWidget();
+      await _notifyApp(listId, 'toggle');
+
+    case 'sync_pending':
+    case 'add_item':
+      break; // pending ops were applied above
+
+    default:
+      return;
+  }
+
+  await SyncService.instance.syncAll();
 }
 
 @pragma('vm:entry-point')
 Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
   await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
-  debugPrint('📥 FCM PUSH RECEIVED (BACKGROUND): Checking hashes...');
-  await globalBackgroundSync();
+  await SyncService.instance.syncAll();
 }
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await HomeWidget.setAppGroupId('HomeWidgetPreferences');
+
   await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
   FirebaseMessaging.onBackgroundMessage(_firebaseMessagingBackgroundHandler);
   HomeWidget.registerInteractivityCallback(interactiveCallback);
@@ -253,7 +137,6 @@ void main() async {
 
 class MyApp extends StatelessWidget {
   const MyApp({super.key});
-
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
@@ -269,7 +152,6 @@ class MyApp extends StatelessWidget {
 
 class ShoppingScreen extends StatefulWidget {
   const ShoppingScreen({super.key});
-
   @override
   State<ShoppingScreen> createState() => _ShoppingScreenState();
 }
@@ -277,44 +159,42 @@ class ShoppingScreen extends StatefulWidget {
 class _ShoppingScreenState extends State<ShoppingScreen>
     with WidgetsBindingObserver {
   final TextEditingController _textController = TextEditingController();
-  CrdtShoppingList _shoppingList = CrdtShoppingList();
+  final ListRepository _repo = ListRepository();
   final GoogleDriveService _driveService = GoogleDriveService();
+  final SyncService _syncService = SyncService.instance;
+
+  String _activeListId = ListRepository.defaultListId;
+  CrdtShoppingList _shoppingList = CrdtShoppingList(
+    metadata: CrdtListMetadata.placeholder(
+      ListRepository.defaultListId,
+      ListRepository.defaultListName,
+    ),
+  );
+  List<ListEntry> _lists = [];
 
   bool _isAuthenticated = false;
   bool _isSyncing = false;
   bool _isSharing = false;
-  late final String _fileName;
   Timer? _syncTimer;
+  Timer? _localQueueTimer;
+  StreamSubscription<RemoteMessage>? _fcmSubscription;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _fileName = _driveService.generateFileName('ScrollApp', 'Main List');
     _initApp();
-  }
-
-  Future<void> _initApp() async {
-    await _loadLocalData();
-    final restored = await _driveService.restoreSession();
-
-    if (restored && mounted) {
-      setState(() => _isAuthenticated = true);
-      await FirebaseMessaging.instance.subscribeToTopic('family_shopping_list');
-
-      FirebaseMessaging.onMessage.listen((RemoteMessage message) {
-        debugPrint('👀 FCM PUSH RECEIVED (FOREGROUND): Checking hashes...');
-        _syncSilentlyAndReload();
-      });
-
-      await _syncSilentlyAndReload();
-      await _driveService.enablePushNotifications(_fileName);
-    }
+    _localQueueTimer = Timer.periodic(
+      const Duration(seconds: 1),
+      (_) => _checkLocalQueue(),
+    );
   }
 
   @override
   void dispose() {
+    _localQueueTimer?.cancel();
     _stopPeriodicSync();
+    _fcmSubscription?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     _textController.dispose();
     super.dispose();
@@ -323,19 +203,75 @@ class _ShoppingScreenState extends State<ShoppingScreen>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      _loadLocalData();
-      _startPeriodicSync();
+      _reload();
+      if (_isAuthenticated) {
+        _sync();
+        _startPeriodicSync();
+      }
     } else if (state == AppLifecycleState.paused) {
       _stopPeriodicSync();
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // Loading & syncing
+  // ---------------------------------------------------------------------------
+
+  Future<void> _initApp() async {
+    await _repo.migrateLegacyKeys();
+    await _reload();
+    await _repo.publishToWidget();
+
+    final restored = await _driveService.restoreSession();
+    if (!restored || !mounted) return;
+    setState(() => _isAuthenticated = true);
+    await _onSignedIn();
+  }
+
+  Future<void> _onSignedIn() async {
+    try {
+      await FirebaseMessaging.instance.subscribeToTopic(_fcmTopic);
+    } catch (e) {
+      debugPrint('FCM subscribe error: $e');
+    }
+    _fcmSubscription ??= FirebaseMessaging.onMessage.listen((_) => _sync());
+    _startPeriodicSync();
+    await _sync();
+  }
+
+  /// Re-reads the registry and the active list from local storage.
+  Future<void> _reload() async {
+    final activeId = await _repo.ensureValidActiveList();
+    final entries = await _repo.getEntries();
+    final list = await _repo.loadOrCreate(activeId);
+    if (!mounted) return;
+    setState(() {
+      _activeListId = activeId;
+      _lists = entries;
+      _shoppingList = list;
+    });
+  }
+
+  Future<void> _sync() async {
+    if (!_isAuthenticated) return;
+    if (mounted) setState(() => _isSyncing = true);
+    try {
+      await _syncService.syncAll(sender: 'app');
+      final entries = await _repo.getEntries();
+      await _driveService.syncWatches({
+        for (final e in entries)
+          if (e.isUsable && e.fileId != null) e.fileId!,
+      });
+    } finally {
+      await _reload();
+      if (mounted) setState(() => _isSyncing = false);
+    }
+  }
+
   void _startPeriodicSync() {
     _stopPeriodicSync();
-    _syncTimer = Timer.periodic(const Duration(seconds: 30), (timer) async {
-      if (_isAuthenticated && !_isSyncing) {
-        _syncSilentlyAndReload();
-      }
+    _syncTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (_isAuthenticated && !_isSyncing) _sync();
     });
   }
 
@@ -344,82 +280,134 @@ class _ShoppingScreenState extends State<ShoppingScreen>
     _syncTimer = null;
   }
 
-  Future<void> _loadLocalData() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.reload();
-    String? jsonString = prefs.getString('crdt_shopping_list');
-    if (jsonString != null) {
-      setState(() {
-        _shoppingList = CrdtShoppingList.fromJson(jsonDecode(jsonString));
-      });
-    }
-    await updateWidgetData(_shoppingList);
+  /// Picks up changes made by background isolates (widget, FCM, WorkManager).
+  Future<void> _checkLocalQueue() async {
+    final updated = await SyncQueue.consumeEvents('app');
+    if (updated.isNotEmpty) await _reload();
   }
 
-  Future<void> _syncSilentlyAndReload() async {
-    if (!mounted) return;
-    setState(() => _isSyncing = true);
-
-    try {
-      await globalBackgroundSync();
-
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.reload();
-      String? jsonString = prefs.getString('crdt_shopping_list');
-
-      if (jsonString != null && mounted) {
-        setState(() {
-          _shoppingList = CrdtShoppingList.fromJson(jsonDecode(jsonString));
-        });
-      }
-    } finally {
-      if (mounted) setState(() => _isSyncing = false);
-    }
+  /// Common tail for list-level operations.
+  Future<void> _afterListsChanged() async {
+    await _reload();
+    await _repo.publishToWidget();
+    unawaited(_sync());
   }
 
-  Future<void> _commitLocalChange() async {
-    final prefs = await SharedPreferences.getInstance();
-    String jsonString = jsonEncode(_shoppingList.toJson());
-    await prefs.setString('crdt_shopping_list', jsonString);
-    await updateWidgetData(_shoppingList);
-
-    await prefs.setBool('needs_remote_upload', true);
-    _syncSilentlyAndReload();
-  }
+  // ---------------------------------------------------------------------------
+  // Auth
+  // ---------------------------------------------------------------------------
 
   Future<void> _signIn() async {
     setState(() => _isSyncing = true);
     final success = await _driveService.signIn();
-
+    if (!mounted) return;
     setState(() {
       _isAuthenticated = success;
       _isSyncing = false;
     });
-
-    if (success) {
-      _startPeriodicSync();
-      await _syncSilentlyAndReload();
-    }
+    if (success) await _onSignedIn();
   }
 
   Future<void> _signOut() async {
-    await _driveService.stopPushNotifications();
-    await _driveService.signOut();
     _stopPeriodicSync();
+    try {
+      await FirebaseMessaging.instance.unsubscribeFromTopic(_fcmTopic);
+    } catch (e) {
+      debugPrint('FCM unsubscribe error: $e');
+    }
+    await _driveService.signOut();
+    await _repo.resetRemoteState();
+    if (!mounted) return;
     setState(() => _isAuthenticated = false);
+    await _afterListsChanged();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Lists
+  // ---------------------------------------------------------------------------
+
+  Future<void> _switchList(String id) async {
+    await _repo.setActiveListId(id);
+    await _afterListsChanged();
+  }
+
+  Future<void> _createNewList() async {
+    final name = await _promptText(
+      title: 'New List',
+      hint: 'List name',
+      action: 'Create',
+    );
+    if (name == null || name.trim().isEmpty) return;
+    await _repo.createList(
+      name,
+      creatorEmail: _driveService.currentUser?.email ?? '',
+    );
+    await _afterListsChanged();
+  }
+
+  Future<void> _renameList(ListEntry entry) async {
+    final name = await _promptText(
+      title: 'Rename list',
+      initial: entry.name,
+      hint: 'List name',
+      action: 'Save',
+    );
+    if (name == null || name.trim().isEmpty || name.trim() == entry.name) {
+      return;
+    }
+    await _repo.renameList(entry.id, name);
+    await _afterListsChanged();
+  }
+
+  Future<void> _trashList(ListEntry entry) async {
+    final confirmed = await _confirm(
+      title: 'Move to Trash?',
+      content: 'Delete "${entry.name}"? You can restore it later from this menu.',
+      action: 'Trash',
+    );
+    if (!confirmed) return;
+    await _repo.trashList(entry.id);
+    await _afterListsChanged();
+  }
+
+  Future<void> _restoreList(ListEntry entry) async {
+    await _repo.restoreList(entry.id);
+    await _afterListsChanged();
+  }
+
+  Future<void> _unsubscribeList(ListEntry entry) async {
+    final confirmed = await _confirm(
+      title: 'Unsubscribe?',
+      content: 'Remove shared list "${entry.name}" from your app?',
+      action: 'Remove',
+    );
+    if (!confirmed) return;
+    await _repo.hideList(entry.id);
+    await _afterListsChanged();
   }
 
   Future<void> _shareList() async {
     if (!_isAuthenticated) return;
-
     setState(() => _isSharing = true);
-    final allContacts = await _driveService.getContacts();
+
+    var fileId = (await _repo.getEntry(_activeListId))?.fileId;
+    if (fileId == null) {
+      // Created recently and not uploaded yet.
+      await _sync();
+      fileId = (await _repo.getEntry(_activeListId))?.fileId;
+    }
+    final allContacts = fileId == null
+        ? <ContactInfo>[]
+        : await _driveService.getContacts();
+    if (!mounted) return;
     setState(() => _isSharing = false);
 
-    if (!mounted) return;
+    if (fileId == null) {
+      _showSnack('List is not synced yet, try again later', Colors.red);
+      return;
+    }
 
     List<ContactInfo> filteredContacts = List.from(allContacts);
-
     final selectedEmail = await showDialog<String>(
       context: context,
       builder: (context) => StatefulBuilder(
@@ -433,14 +421,13 @@ class _ShoppingScreenState extends State<ShoppingScreen>
                   hintText: 'Search (name or email)',
                 ),
                 onChanged: (val) {
+                  final q = val.toLowerCase();
                   setDialogState(() {
                     filteredContacts = allContacts
                         .where(
                           (c) =>
-                              c.name.toLowerCase().contains(
-                                val.toLowerCase(),
-                              ) ||
-                              c.email.toLowerCase().contains(val.toLowerCase()),
+                              c.name.toLowerCase().contains(q) ||
+                              c.email.toLowerCase().contains(q),
                         )
                         .toList();
                   });
@@ -462,128 +449,255 @@ class _ShoppingScreenState extends State<ShoppingScreen>
       ),
     );
 
-    if (selectedEmail != null && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Sharing access with $selectedEmail...')),
-      );
+    if (selectedEmail == null || !mounted) return;
+    _showSnack('Sharing access with $selectedEmail...', null);
+    final success = await _driveService.shareFile(fileId, selectedEmail);
+    if (!mounted) return;
+    success
+        ? _showSnack('Successfully shared!', Colors.green)
+        : _showSnack('Access granting error', Colors.red);
+  }
 
-      final success = await _driveService.shareFileWithUser(
-        _fileName,
-        selectedEmail,
-      );
-      if (!mounted) return;
+  // ---------------------------------------------------------------------------
+  // Items (always in the active list)
+  // ---------------------------------------------------------------------------
 
-      if (success) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Successfully shared!'),
-            backgroundColor: Colors.green,
-          ),
-        );
-      } else {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Access granting error'),
-            backgroundColor: Colors.red,
-          ),
-        );
-      }
+  /// Applies [change] to the active list in memory, then persists it (merged
+  /// with whatever is stored) and schedules a sync.
+  Future<void> _changeActiveList(
+    void Function(CrdtShoppingList list) change,
+  ) async {
+    final listId = _activeListId;
+    final list = _shoppingList;
+    setState(() => change(list));
+    final saved = await _repo.saveList(listId, list);
+    if (mounted && _activeListId == listId) {
+      setState(() => _shoppingList = saved);
     }
+    await _repo.publishToWidget();
+    unawaited(_sync());
   }
 
   void _addItem() {
-    if (_textController.text.isNotEmpty) {
-      setState(() {
-        final id = DateTime.now().millisecondsSinceEpoch.toString();
-        final newItem = CrdtShoppingItem.create(id, _textController.text);
-        _shoppingList.putItem(newItem);
-      });
-      _textController.clear();
-      _commitLocalChange();
-    }
+    final text = _textController.text.trim();
+    if (text.isEmpty) return;
+    _textController.clear();
+    _changeActiveList(
+      (list) => list.putItem(CrdtShoppingItem.create(const Uuid().v4(), text)),
+    );
   }
 
   Future<void> _editItem(CrdtShoppingItem item) async {
-    final TextEditingController editController = TextEditingController(
-      text: item.name.value,
+    final newName = await _promptText(
+      title: 'Edit',
+      initial: item.name.value,
+      action: 'Save',
     );
+    if (newName == null ||
+        newName.trim().isEmpty ||
+        newName.trim() == item.name.value) {
+      return;
+    }
+    final name = newName.trim();
+    _changeItem(
+      item.id,
+      (it) => it.name = LwwRecord(
+        value: name,
+        timestamp: DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
+  }
 
-    final newName = await showDialog<String>(
+  void _deleteItem(CrdtShoppingItem item) {
+    _changeItem(
+      item.id,
+      (it) => it.isDeleted = LwwRecord(
+        value: true,
+        timestamp: DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
+  }
+
+  void _toggleItem(CrdtShoppingItem item, bool? value) {
+    _changeItem(
+      item.id,
+      (it) => it.isBought = LwwRecord(
+        value: value ?? false,
+        timestamp: DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
+  }
+
+  /// Looks the item up by id in the current list: the [CrdtShoppingItem] a
+  /// widget was built with may belong to a list object replaced by a reload.
+  void _changeItem(String itemId, void Function(CrdtShoppingItem item) change) {
+    _changeActiveList((list) {
+      final item = list.items[itemId];
+      if (item != null) change(item);
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Dialog helpers
+  // ---------------------------------------------------------------------------
+
+  Future<String?> _promptText({
+    required String title,
+    required String action,
+    String initial = '',
+    String? hint,
+  }) async {
+    final controller = TextEditingController(text: initial);
+    final result = await showDialog<String>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Edit'),
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
         content: TextField(
-          controller: editController,
+          controller: controller,
           autofocus: true,
-          decoration: const InputDecoration(hintText: 'Item name'),
-          onSubmitted: (value) => Navigator.pop(context, value),
+          decoration: InputDecoration(hintText: hint),
+          onSubmitted: (val) => Navigator.pop(ctx, val),
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context),
+            onPressed: () => Navigator.pop(ctx),
             child: const Text('Cancel'),
           ),
           TextButton(
-            onPressed: () => Navigator.pop(context, editController.text),
-            child: const Text('Save'),
+            onPressed: () => Navigator.pop(ctx, controller.text),
+            child: Text(action),
           ),
         ],
       ),
     );
+    controller.dispose();
+    return result;
+  }
 
-    if (newName != null &&
-        newName.trim().isNotEmpty &&
-        newName.trim() != item.name.value) {
-      setState(() {
-        item.name = LwwRecord(
-          value: newName.trim(),
-          timestamp: DateTime.now().millisecondsSinceEpoch,
-        );
-      });
-      _commitLocalChange();
+  Future<bool> _confirm({
+    required String title,
+    required String content,
+    required String action,
+  }) async {
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: Text(content),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(action, style: const TextStyle(color: Colors.red)),
+          ),
+        ],
+      ),
+    );
+    return result == true;
+  }
+
+  void _showSnack(String text, Color? color) {
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(text), backgroundColor: color));
+  }
+
+  // ---------------------------------------------------------------------------
+  // UI
+  // ---------------------------------------------------------------------------
+
+  Widget _buildListTile(ListEntry entry, bool isBusy) {
+    final isSelected = entry.id == _activeListId;
+    final isTrashed = entry.isTrashed;
+
+    String? subtitle;
+    if (!entry.ownedByMe) {
+      subtitle = 'Shared with me';
+    } else if (_isAuthenticated && entry.fileId == null && !isTrashed) {
+      subtitle = 'Not synced yet';
     }
-  }
 
-  void _deleteItem(CrdtShoppingItem item) {
-    setState(() {
-      item.isDeleted = LwwRecord(
-        value: true,
-        timestamp: DateTime.now().millisecondsSinceEpoch,
-      );
-    });
-    _commitLocalChange();
-  }
+    final Widget trailing = isTrashed
+        ? IconButton(
+            icon: const Icon(Icons.restore, color: Colors.green),
+            tooltip: 'Restore',
+            onPressed: isBusy ? null : () => _restoreList(entry),
+          )
+        : PopupMenuButton<String>(
+            enabled: !isBusy,
+            onSelected: (action) {
+              Navigator.pop(context);
+              switch (action) {
+                case 'rename':
+                  _renameList(entry);
+                case 'trash':
+                  _trashList(entry);
+                case 'unsubscribe':
+                  _unsubscribeList(entry);
+              }
+            },
+            itemBuilder: (_) => [
+              const PopupMenuItem(value: 'rename', child: Text('Rename')),
+              if (entry.ownedByMe)
+                const PopupMenuItem(
+                  value: 'trash',
+                  child: Text('Move to trash'),
+                )
+              else
+                const PopupMenuItem(
+                  value: 'unsubscribe',
+                  child: Text('Unsubscribe'),
+                ),
+            ],
+          );
 
-  void _toggleItem(CrdtShoppingItem item, bool? value) {
-    setState(() {
-      item.isBought = LwwRecord(
-        value: value ?? false,
-        timestamp: DateTime.now().millisecondsSinceEpoch,
-      );
-    });
-    _commitLocalChange();
+    return ListTile(
+      selected: isSelected,
+      selectedTileColor: Colors.teal.withValues(alpha: 0.15),
+      selectedColor: Colors.teal,
+      leading: Icon(
+        isTrashed
+            ? Icons.delete_sweep
+            : (entry.ownedByMe ? Icons.list : Icons.people),
+        color: isTrashed ? Colors.grey : (isSelected ? Colors.teal : null),
+      ),
+      title: Text(
+        entry.name,
+        style: TextStyle(
+          fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
+          color: isTrashed
+              ? Colors.grey
+              : (isSelected ? Colors.teal : Colors.black),
+          decoration: isTrashed ? TextDecoration.lineThrough : null,
+        ),
+      ),
+      subtitle: subtitle == null
+          ? null
+          : Text(
+              subtitle,
+              style: const TextStyle(fontSize: 11, color: Colors.grey),
+            ),
+      trailing: trailing,
+      onTap: () {
+        Navigator.pop(context);
+        if (!isSelected && !isTrashed) _switchList(entry.id);
+      },
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final activeItems = _shoppingList.visibleItems
-        .where((item) => !item.isBought.value)
-        .toList();
-    activeItems.sort((a, b) => b.name.timestamp.compareTo(a.name.timestamp));
-
-    final boughtItems = _shoppingList.visibleItems
-        .where((item) => item.isBought.value)
-        .toList();
-    boughtItems.sort(
-      (a, b) => b.isBought.timestamp.compareTo(a.isBought.timestamp),
-    );
-
-    final sortedVisibleItems = [...activeItems, ...boughtItems];
+    final sortedVisibleItems = _shoppingList.sortedVisibleItems;
     final isBusy = _isSyncing || _isSharing;
+    final activeEntry = _lists.where((e) => e.id == _activeListId).firstOrNull;
+    final title = activeEntry?.name ?? _shoppingList.metadata.name;
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Shopping list'),
+        title: Text(title),
         backgroundColor: Theme.of(context).colorScheme.inversePrimary,
         actions: [
           if (_isAuthenticated)
@@ -612,13 +726,37 @@ class _ShoppingScreenState extends State<ShoppingScreen>
                       ),
                     )
                   : const Icon(Icons.sync),
-              onPressed: isBusy ? null : _syncSilentlyAndReload,
+              onPressed: isBusy ? null : _sync,
             ),
           IconButton(
             icon: Icon(_isAuthenticated ? Icons.logout : Icons.login),
             onPressed: isBusy ? null : (_isAuthenticated ? _signOut : _signIn),
           ),
         ],
+      ),
+      drawer: Drawer(
+        child: ListView(
+          padding: EdgeInsets.zero,
+          children: [
+            DrawerHeader(
+              decoration: BoxDecoration(
+                color: Theme.of(context).colorScheme.inversePrimary,
+              ),
+              child: const Text('My Lists', style: TextStyle(fontSize: 24)),
+            ),
+            for (final entry in _lists.where((e) => !e.isHidden))
+              _buildListTile(entry, isBusy),
+            const Divider(),
+            ListTile(
+              leading: const Icon(Icons.add),
+              title: const Text('Create New List'),
+              onTap: () {
+                Navigator.pop(context);
+                _createNewList();
+              },
+            ),
+          ],
+        ),
       ),
       body: Column(
         children: [
@@ -675,7 +813,7 @@ class _ShoppingScreenState extends State<ShoppingScreen>
                         child: ListTile(
                           leading: Checkbox(
                             value: item.isBought.value,
-                            onChanged: (value) => _toggleItem(item, value),
+                            onChanged: (val) => _toggleItem(item, val),
                           ),
                           title: Text(
                             item.name.value,
