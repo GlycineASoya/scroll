@@ -123,6 +123,15 @@ class ListRepository {
       await setActiveListId(usable.first.id);
       return usable.first.id;
     }
+    // Nothing usable: bring the main list back rather than creating yet
+    // another "Main List" (that is how duplicates piled up).
+    for (final e in entries) {
+      if (!e.isHidden && (e.id == defaultListId || e.name == defaultListName)) {
+        await restoreList(e.id);
+        await setActiveListId(e.id);
+        return e.id;
+      }
+    }
     return createList(defaultListName, creatorEmail: '');
   }
 
@@ -439,9 +448,19 @@ class ListRepository {
       if (e.id == activeId && e.name.isNotEmpty) activeName = e.name;
     }
 
+    // All items still to buy, but only the most recent bought ones: the
+    // widget embeds every row in one update, which Android caps in size,
+    // and the bought history only grows.
+    const maxBoughtInWidget = 30;
+    var bought = 0;
     final widgetItems = [
       for (final item in list.sortedVisibleItems)
-        {'id': item.id, 'name': item.name.value, 'isBought': item.isBought.value},
+        if (!item.isBought.value || bought++ < maxBoughtInWidget)
+          {
+            'id': item.id,
+            'name': item.name.value,
+            'isBought': item.isBought.value,
+          },
     ];
     if (widgetItems.isEmpty) {
       widgetItems.add({'id': 'empty', 'name': 'Empty list', 'isBought': false});
