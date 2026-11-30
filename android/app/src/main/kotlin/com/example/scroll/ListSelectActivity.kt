@@ -2,8 +2,6 @@ package com.example.scroll
 
 import android.app.Activity
 import android.app.AlertDialog
-import android.appwidget.AppWidgetManager
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
@@ -17,7 +15,6 @@ import android.view.ViewGroup
 import android.widget.ArrayAdapter
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.RemoteViews
 import android.widget.TextView
 import android.widget.Toast
 import es.antonborri.home_widget.HomeWidgetBackgroundReceiver
@@ -175,17 +172,7 @@ class ListSelectActivity : Activity() {
             .putString("list_data_json", placeholder.toString())
             .commit()
 
-    val appWidgetManager = AppWidgetManager.getInstance(applicationContext)
-    val appWidgetIds =
-            appWidgetManager.getAppWidgetIds(
-                    ComponentName(applicationContext, ShoppingListWidget::class.java)
-            )
-    // Partial update: a full updateAppWidget with these views would drop the
-    // list adapter and all click handlers.
-    val views = RemoteViews(packageName, R.layout.widget_layout)
-    views.setTextViewText(R.id.widget_title_text, "${list.name} ▼")
-    appWidgetManager.partiallyUpdateAppWidget(appWidgetIds, views)
-    appWidgetManager.notifyAppWidgetViewDataChanged(appWidgetIds, R.id.widget_list_view)
+    ShoppingListWidget.updateAll(applicationContext)
 
     sendToDart("scrollapp://switch_list?id=${Uri.encode(list.id)}")
   }

@@ -546,32 +546,16 @@ class _ShoppingScreenState extends State<ShoppingScreen>
     required String action,
     String initial = '',
     String? hint,
-  }) async {
-    final controller = TextEditingController(text: initial);
-    final result = await showDialog<String>(
+  }) {
+    return showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(title),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          decoration: InputDecoration(hintText: hint),
-          onSubmitted: (val) => Navigator.pop(ctx, val),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, controller.text),
-            child: Text(action),
-          ),
-        ],
+      builder: (_) => _TextPromptDialog(
+        title: title,
+        action: action,
+        initial: initial,
+        hint: hint,
       ),
     );
-    controller.dispose();
-    return result;
   }
 
   Future<bool> _confirm({
@@ -834,6 +818,60 @@ class _ShoppingScreenState extends State<ShoppingScreen>
           ),
         ],
       ),
+    );
+  }
+}
+
+/// Text input dialog. Owns its controller so it is disposed only after the
+/// dialog's exit animation, when the TextField no longer uses it.
+class _TextPromptDialog extends StatefulWidget {
+  const _TextPromptDialog({
+    required this.title,
+    required this.action,
+    required this.initial,
+    this.hint,
+  });
+
+  final String title;
+  final String action;
+  final String initial;
+  final String? hint;
+
+  @override
+  State<_TextPromptDialog> createState() => _TextPromptDialogState();
+}
+
+class _TextPromptDialogState extends State<_TextPromptDialog> {
+  late final TextEditingController _controller = TextEditingController(
+    text: widget.initial,
+  );
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(widget.title),
+      content: TextField(
+        controller: _controller,
+        autofocus: true,
+        decoration: InputDecoration(hintText: widget.hint),
+        onSubmitted: (val) => Navigator.pop(context, val),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        TextButton(
+          onPressed: () => Navigator.pop(context, _controller.text),
+          child: Text(widget.action),
+        ),
+      ],
     );
   }
 }

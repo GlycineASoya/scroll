@@ -2,12 +2,11 @@ package com.example.scroll
 
 import android.app.Activity
 import android.app.AlertDialog
-import android.appwidget.AppWidgetManager
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.view.WindowManager
 import android.widget.EditText
 import android.widget.LinearLayout
 import es.antonborri.home_widget.HomeWidgetBackgroundReceiver
@@ -57,7 +56,10 @@ class QuickAddActivity : Activity() {
                     .setOnCancelListener { finishAndRemoveTask() }
                     .create()
 
+    dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE)
     dialog.show()
+    input.requestFocus()
+    input.setSelection(input.text.length)
   }
 
   private fun saveItemToWidgetAndPending(context: Context, listId: String?, itemName: String) {
@@ -148,12 +150,7 @@ class QuickAddActivity : Activity() {
   }
 
   private fun refreshWidget(context: Context) {
-    val appWidgetManager = AppWidgetManager.getInstance(context)
-    val thisWidget = ComponentName(context, ShoppingListWidget::class.java)
-    appWidgetManager.notifyAppWidgetViewDataChanged(
-            appWidgetManager.getAppWidgetIds(thisWidget),
-            R.id.widget_list_view
-    )
+    ShoppingListWidget.updateAll(context)
 
     val syncIntent =
             Intent(context, HomeWidgetBackgroundReceiver::class.java).apply {
