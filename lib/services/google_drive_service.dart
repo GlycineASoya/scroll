@@ -83,6 +83,8 @@ class GoogleDriveService {
 
   static const String _jsonMime = 'application/json';
   static const String _watchesKey = 'drive_watches';
+  static const Duration _watchRequestedLifetime = Duration(days: 1);
+  static const Duration _watchMinRenewInterval = Duration(minutes: 30);
 
   final GoogleSignIn _googleSignIn = GoogleSignIn(
     scopes: [
@@ -316,8 +318,13 @@ class GoogleDriveService {
   // Push: Drive watch channels (one per list file)
   // ---------------------------------------------------------------------------
 
-  /// Makes sure exactly [fileIds] are watched: starts missing or soon-to-expire
+  /// Makes sure exactly [fileIds] are watched: starts missing or half-expired
   /// channels and stops channels for files no longer in the set.
+  ///
+  /// Drive never renews a channel by itself, and it caps how long one lives.
+  /// A file without a live channel sends no push notification, so the other
+  /// phone only learns about a change when someone opens the app. This must
+  /// therefore also run from background syncs, not only in the open app.
   Future<void> syncWatches(Set<String> fileIds) {
     // Concurrent calls would both see "no channel yet" and create duplicate
     // channels per file (and hit Drive's subscription rate limit sooner).
@@ -354,8 +361,9 @@ class GoogleDriveService {
 
     for (final fileId in fileIds) {
       final existing = watches[fileId];
-      final expiration = existing?['expiration'] as int? ?? 0;
-      if (expiration > now + const Duration(days: 1).inMilliseconds) continue;
+      // Entries from the previous version have no renewAt: renew them.
+      final renewAt = existing?['renewAt'] as int? ?? 0;
+      if (now < renewAt) continue;
       if (existing != null) await _stopChannel(existing);
       watches.remove(fileId);
 
@@ -367,25 +375,37 @@ class GoogleDriveService {
             type: 'web_hook',
             address: '$baseUrl$webhookPath',
             token: secretToken,
+            // Ask for the longest life; Drive may grant less.
+            expiration: '${now + _watchRequestedLifetime.inMilliseconds}',
           ),
           fileId,
         );
         if (response.resourceId == null) continue;
+        final expiration =
+            int.tryParse(response.expiration ?? '') ??
+            now + const Duration(hours: 1).inMilliseconds;
+        // Renew halfway through whatever lifetime Drive granted, but never
+        // more often than every 30 minutes (Drive rate-limits new channels).
+        final halfLife = (expiration - now) ~/ 2;
         watches[fileId] = {
           'channelId': channelId,
           'resourceId': response.resourceId,
-          'expiration':
-              int.tryParse(response.expiration ?? '') ??
-              now + const Duration(days: 6).inMilliseconds,
+          'expiration': expiration,
+          'renewAt':
+              now +
+              (halfLife > _watchMinRenewInterval.inMilliseconds
+                  ? halfLife
+                  : _watchMinRenewInterval.inMilliseconds),
         };
+        debugPrint(
+          '👀 Drive Watch for $fileId until '
+          '${DateTime.fromMillisecondsSinceEpoch(expiration)}',
+        );
       } catch (e) {
         debugPrint('❌ Error enabling Drive Watch for $fileId: $e');
         // No channel; retry in about an hour instead of on every sync.
         watches[fileId] = {
-          'expiration':
-              now +
-              const Duration(days: 1).inMilliseconds +
-              const Duration(hours: 1).inMilliseconds,
+          'renewAt': now + const Duration(hours: 1).inMilliseconds,
         };
       }
     }

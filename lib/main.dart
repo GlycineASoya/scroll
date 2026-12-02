@@ -130,8 +130,9 @@ void main() async {
   Workmanager().registerPeriodicTask(
     "1",
     syncTaskName,
-    frequency: const Duration(minutes: 720),
-    existingWorkPolicy: ExistingWorkPolicy.keep,
+    // Also renews the Drive push channels, which live at most a day.
+    frequency: const Duration(hours: 6),
+    existingWorkPolicy: ExistingWorkPolicy.update,
     constraints: Constraints(networkType: NetworkType.connected),
   );
 
@@ -263,11 +264,6 @@ class _ShoppingScreenState extends State<ShoppingScreen>
     if (mounted) setState(() => _isSyncing = true);
     try {
       await _syncService.syncAll(sender: 'app');
-      final entries = await _repo.getEntries();
-      await _driveService.syncWatches({
-        for (final e in entries)
-          if (e.isUsable && e.fileId != null) e.fileId!,
-      });
     } finally {
       await _reload();
       if (mounted) setState(() => _isSyncing = false);

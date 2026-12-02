@@ -150,6 +150,13 @@ class SyncService {
         changed = await _syncList(entry, remote) || changed;
       }
 
+      // Keep push channels alive from background syncs too: they expire, and
+      // were only renewed while the app was open.
+      await _drive.syncWatches({
+        for (final e in await _repo.getEntries())
+          if (e.isUsable && e.fileId != null) e.fileId!,
+      });
+
       if (changed) {
         await _repo.ensureValidActiveList();
         await _repo.publishToWidget();
