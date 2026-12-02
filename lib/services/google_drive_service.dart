@@ -1,6 +1,8 @@
 // lib/services/google_drive_service.dart
 
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 import 'package:googleapis/drive/v3.dart' as drive;
@@ -17,15 +19,60 @@ class ContactInfo {
 
 /// Asks for fresh auth headers on every request: access tokens expire after
 /// an hour, and google_sign_in refreshes them transparently.
+///
+/// Every request has a deadline. After a network switch (Wi-Fi <-> mobile) a
+/// pooled connection can hang for many minutes; without a deadline one stuck
+/// request blocks every later sync of the isolate. On a network error the
+/// connection pool is dropped, so the next request opens a fresh connection.
 class GoogleAuthClient extends http.BaseClient {
+  static const Duration _timeout = Duration(seconds: 30);
+
   final Future<Map<String, String>> Function() _headers;
-  final http.Client _client = http.Client();
+  http.Client _client = http.Client();
   GoogleAuthClient(this._headers);
+
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
-    request.headers.addAll(await _headers());
-    return _client.send(request);
+    try {
+      request.headers.addAll(await _headers().timeout(_timeout));
+      final response = await _client.send(request).timeout(_timeout);
+      return http.StreamedResponse(
+        response.stream.timeout(
+          _timeout,
+          onTimeout: (sink) {
+            sink.addError(TimeoutException('Response body stalled'));
+            sink.close();
+            _resetConnections();
+          },
+        ),
+        response.statusCode,
+        contentLength: response.contentLength,
+        request: response.request,
+        headers: response.headers,
+        isRedirect: response.isRedirect,
+        persistentConnection: response.persistentConnection,
+        reasonPhrase: response.reasonPhrase,
+      );
+    } on TimeoutException {
+      _resetConnections();
+      rethrow;
+    } on SocketException {
+      _resetConnections();
+      rethrow;
+    } on http.ClientException {
+      _resetConnections();
+      rethrow;
+    }
   }
+
+  void _resetConnections() {
+    final old = _client;
+    _client = http.Client();
+    old.close();
+  }
+
+  @override
+  void close() => _client.close();
 }
 
 class GoogleDriveService {
@@ -36,6 +83,8 @@ class GoogleDriveService {
 
   static const String _jsonMime = 'application/json';
   static const String _watchesKey = 'drive_watches';
+  static const Duration _watchRequestedLifetime = Duration(days: 1);
+  static const Duration _watchMinRenewInterval = Duration(minutes: 30);
 
   final GoogleSignIn _googleSignIn = GoogleSignIn(
     scopes: [
@@ -115,7 +164,7 @@ class GoogleDriveService {
         final page = await _driveApi!.files.list(
           q: "name contains '${_q(appName)}_' and mimeType = '$_jsonMime'",
           $fields:
-              'nextPageToken, files(id, name, md5Checksum, trashed, ownedByMe)',
+              'nextPageToken, files(id, name, md5Checksum, trashed, ownedByMe, shared, createdTime)',
           pageSize: 1000,
           pageToken: pageToken,
         );
@@ -170,6 +219,20 @@ class GoogleDriveService {
       return result.md5Checksum;
     } catch (e) {
       debugPrint('File uploading error: $e');
+      return null;
+    }
+  }
+
+  /// Current md5 of a file, or null on error.
+  Future<String?> getMd5(String fileId) async {
+    if (_driveApi == null) return null;
+    try {
+      final file =
+          await _driveApi!.files.get(fileId, $fields: 'md5Checksum')
+              as drive.File;
+      return file.md5Checksum;
+    } catch (e) {
+      debugPrint('Error reading md5: $e');
       return null;
     }
   }
@@ -255,9 +318,26 @@ class GoogleDriveService {
   // Push: Drive watch channels (one per list file)
   // ---------------------------------------------------------------------------
 
-  /// Makes sure exactly [fileIds] are watched: starts missing or soon-to-expire
+  /// Makes sure exactly [fileIds] are watched: starts missing or half-expired
   /// channels and stops channels for files no longer in the set.
-  Future<void> syncWatches(Set<String> fileIds) async {
+  ///
+  /// Drive never renews a channel by itself, and it caps how long one lives.
+  /// A file without a live channel sends no push notification, so the other
+  /// phone only learns about a change when someone opens the app. This must
+  /// therefore also run from background syncs, not only in the open app.
+  Future<void> syncWatches(Set<String> fileIds) {
+    // Concurrent calls would both see "no channel yet" and create duplicate
+    // channels per file (and hit Drive's subscription rate limit sooner).
+    final next = (_watchesRunning ?? Future<void>.value()).then(
+      (_) => _syncWatches(fileIds),
+    );
+    _watchesRunning = next.catchError((_) {});
+    return next;
+  }
+
+  Future<void>? _watchesRunning;
+
+  Future<void> _syncWatches(Set<String> fileIds) async {
     if (_driveApi == null) return;
     const baseUrl = String.fromEnvironment('WEBHOOK_BASE_URL');
     if (baseUrl.isEmpty) return;
@@ -281,8 +361,9 @@ class GoogleDriveService {
 
     for (final fileId in fileIds) {
       final existing = watches[fileId];
-      final expiration = existing?['expiration'] as int? ?? 0;
-      if (expiration > now + const Duration(days: 1).inMilliseconds) continue;
+      // Entries from the previous version have no renewAt: renew them.
+      final renewAt = existing?['renewAt'] as int? ?? 0;
+      if (now < renewAt) continue;
       if (existing != null) await _stopChannel(existing);
       watches.remove(fileId);
 
@@ -294,25 +375,37 @@ class GoogleDriveService {
             type: 'web_hook',
             address: '$baseUrl$webhookPath',
             token: secretToken,
+            // Ask for the longest life; Drive may grant less.
+            expiration: '${now + _watchRequestedLifetime.inMilliseconds}',
           ),
           fileId,
         );
         if (response.resourceId == null) continue;
+        final expiration =
+            int.tryParse(response.expiration ?? '') ??
+            now + const Duration(hours: 1).inMilliseconds;
+        // Renew halfway through whatever lifetime Drive granted, but never
+        // more often than every 30 minutes (Drive rate-limits new channels).
+        final halfLife = (expiration - now) ~/ 2;
         watches[fileId] = {
           'channelId': channelId,
           'resourceId': response.resourceId,
-          'expiration':
-              int.tryParse(response.expiration ?? '') ??
-              now + const Duration(days: 6).inMilliseconds,
+          'expiration': expiration,
+          'renewAt':
+              now +
+              (halfLife > _watchMinRenewInterval.inMilliseconds
+                  ? halfLife
+                  : _watchMinRenewInterval.inMilliseconds),
         };
+        debugPrint(
+          '👀 Drive Watch for $fileId until '
+          '${DateTime.fromMillisecondsSinceEpoch(expiration)}',
+        );
       } catch (e) {
         debugPrint('❌ Error enabling Drive Watch for $fileId: $e');
         // No channel; retry in about an hour instead of on every sync.
         watches[fileId] = {
-          'expiration':
-              now +
-              const Duration(days: 1).inMilliseconds +
-              const Duration(hours: 1).inMilliseconds,
+          'renewAt': now + const Duration(hours: 1).inMilliseconds,
         };
       }
     }

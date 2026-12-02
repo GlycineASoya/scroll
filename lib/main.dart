@@ -17,16 +17,15 @@ import 'services/list_repository.dart';
 import 'services/sync_service.dart';
 import 'sync_queue.dart';
 
-const String syncTaskName = "com.example.scroll.periodicSync";
+const String syncTaskName = SyncService.backgroundTaskName;
 const String _fcmTopic = 'family_shopping_list';
 
 @pragma('vm:entry-point')
 void callbackDispatcher() {
   Workmanager().executeTask((taskName, inputData) async {
-    if (taskName == syncTaskName) {
-      await SyncService.instance.syncAll();
-    }
-    return Future.value(true);
+    if (taskName != syncTaskName) return true;
+    // false makes WorkManager retry with backoff.
+    return SyncService.instance.syncAll();
   });
 }
 
@@ -106,13 +105,17 @@ Future<void> interactiveCallback(Uri? uri) async {
       return;
   }
 
-  await SyncService.instance.syncAll();
+  // Not synced in place: this isolate lives only as long as the widget
+  // broadcast, and the process is frozen soon after, often mid-upload.
+  await SyncService.requestBackgroundSync();
 }
 
 @pragma('vm:entry-point')
 Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
   await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
-  await SyncService.instance.syncAll();
+  // The FCM handler gets only a short execution window; a slow mobile
+  // connection easily outlasts it.
+  await SyncService.requestBackgroundSync();
 }
 
 void main() async {
@@ -123,12 +126,13 @@ void main() async {
   FirebaseMessaging.onBackgroundMessage(_firebaseMessagingBackgroundHandler);
   HomeWidget.registerInteractivityCallback(interactiveCallback);
 
-  Workmanager().initialize(callbackDispatcher, isInDebugMode: true);
+  await Workmanager().initialize(callbackDispatcher);
   Workmanager().registerPeriodicTask(
     "1",
     syncTaskName,
-    frequency: const Duration(minutes: 720),
-    existingWorkPolicy: ExistingWorkPolicy.keep,
+    // Also renews the Drive push channels, which live at most a day.
+    frequency: const Duration(hours: 6),
+    existingWorkPolicy: ExistingWorkPolicy.update,
     constraints: Constraints(networkType: NetworkType.connected),
   );
 
@@ -210,6 +214,9 @@ class _ShoppingScreenState extends State<ShoppingScreen>
       }
     } else if (state == AppLifecycleState.paused) {
       _stopPeriodicSync();
+      // A sync started just before leaving the app (add an item, lock the
+      // phone) would be frozen with the process. Finish it in WorkManager.
+      if (_isAuthenticated) SyncService.requestBackgroundSync();
     }
   }
 
@@ -257,11 +264,6 @@ class _ShoppingScreenState extends State<ShoppingScreen>
     if (mounted) setState(() => _isSyncing = true);
     try {
       await _syncService.syncAll(sender: 'app');
-      final entries = await _repo.getEntries();
-      await _driveService.syncWatches({
-        for (final e in entries)
-          if (e.isUsable && e.fileId != null) e.fileId!,
-      });
     } finally {
       await _reload();
       if (mounted) setState(() => _isSyncing = false);
@@ -362,7 +364,8 @@ class _ShoppingScreenState extends State<ShoppingScreen>
   Future<void> _trashList(ListEntry entry) async {
     final confirmed = await _confirm(
       title: 'Move to Trash?',
-      content: 'Delete "${entry.name}"? You can restore it later from this menu.',
+      content:
+          'Delete "${entry.name}"? You can restore it later from this menu.',
       action: 'Trash',
     );
     if (!confirmed) return;
@@ -546,32 +549,16 @@ class _ShoppingScreenState extends State<ShoppingScreen>
     required String action,
     String initial = '',
     String? hint,
-  }) async {
-    final controller = TextEditingController(text: initial);
-    final result = await showDialog<String>(
+  }) {
+    return showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(title),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          decoration: InputDecoration(hintText: hint),
-          onSubmitted: (val) => Navigator.pop(ctx, val),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, controller.text),
-            child: Text(action),
-          ),
-        ],
+      builder: (_) => _TextPromptDialog(
+        title: title,
+        action: action,
+        initial: initial,
+        hint: hint,
       ),
     );
-    controller.dispose();
-    return result;
   }
 
   Future<bool> _confirm({
@@ -834,6 +821,60 @@ class _ShoppingScreenState extends State<ShoppingScreen>
           ),
         ],
       ),
+    );
+  }
+}
+
+/// Text input dialog. Owns its controller so it is disposed only after the
+/// dialog's exit animation, when the TextField no longer uses it.
+class _TextPromptDialog extends StatefulWidget {
+  const _TextPromptDialog({
+    required this.title,
+    required this.action,
+    required this.initial,
+    this.hint,
+  });
+
+  final String title;
+  final String action;
+  final String initial;
+  final String? hint;
+
+  @override
+  State<_TextPromptDialog> createState() => _TextPromptDialogState();
+}
+
+class _TextPromptDialogState extends State<_TextPromptDialog> {
+  late final TextEditingController _controller = TextEditingController(
+    text: widget.initial,
+  );
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(widget.title),
+      content: TextField(
+        controller: _controller,
+        autofocus: true,
+        decoration: InputDecoration(hintText: widget.hint),
+        onSubmitted: (val) => Navigator.pop(context, val),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        TextButton(
+          onPressed: () => Navigator.pop(context, _controller.text),
+          child: Text(widget.action),
+        ),
+      ],
     );
   }
 }

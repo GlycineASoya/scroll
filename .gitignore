@@ -49,3 +49,5 @@ env.json
 firebase.json
 android/app/google-services.json
 ios/Runner/GoogleService-Info.plist
+# Google OAuth client secrets
+client_secret_*.json
