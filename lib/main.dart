@@ -113,9 +113,12 @@ Future<void> interactiveCallback(Uri? uri) async {
 @pragma('vm:entry-point')
 Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
   await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
-  // The FCM handler gets only a short execution window; a slow mobile
-  // connection easily outlasts it.
-  await SyncService.requestBackgroundSync();
+  // Sync right here: a high-priority push wakes the phone from Doze and lets
+  // the app use the network for a short while, but a WorkManager job
+  // scheduled from here would wait until the phone leaves Doze (that is,
+  // until the user picks it up). If this sync fails or is cut short,
+  // syncAll schedules that job as the fallback.
+  await SyncService.instance.syncAll(sender: 'push');
 }
 
 void main() async {

@@ -50,12 +50,13 @@ class SyncService {
 
   /// Runs a full sync. Concurrent calls within one isolate are coalesced:
   /// a call made while a sync is running schedules one more pass and waits
-  /// for it. [sender] is 'app' for the UI isolate, 'background' otherwise.
+  /// for it. [sender] is 'app' for the UI isolate, 'push' for the FCM
+  /// handler and 'background' for the WorkManager job.
   ///
   /// Returns false if something could not be synced (offline, timeout, Drive
-  /// error, another isolate holding the lock). In that case a background sync
-  /// is scheduled to run once the network is available, so local changes are
-  /// not stuck on this device until the app is opened again.
+  /// error, another isolate holding the lock). For 'app' and 'push' a
+  /// background sync is then scheduled to run once the network is available;
+  /// the WorkManager job itself is retried by WorkManager.
   Future<bool> syncAll({String sender = 'background'}) {
     if (_running != null) {
       _rerun = true;
@@ -78,7 +79,7 @@ class SyncService {
         ok = false;
       }
     } while (_rerun);
-    if (!ok && sender == 'app') await requestBackgroundSync();
+    if (!ok && sender != 'background') await requestBackgroundSync();
     return ok;
   }
 
@@ -117,10 +118,11 @@ class SyncService {
     // Not signed in: nothing to sync, and nothing to retry.
     if (!await _drive.restoreSession()) return true;
     // A background job waits out a lock abandoned by a frozen isolate instead
-    // of giving up; the UI isolate does not keep the spinner up that long.
-    final lockWait = sender == 'app'
-        ? const Duration(seconds: 20)
-        : _lockTtl + const Duration(seconds: 5);
+    // of giving up; the UI isolate does not keep the spinner up that long,
+    // and the FCM handler has only a short window (it falls back to a job).
+    final lockWait = sender == 'background'
+        ? _lockTtl + const Duration(seconds: 5)
+        : const Duration(seconds: 20);
     if (!await _acquireLock(lockWait)) {
       debugPrint('Sync skipped: another isolate is syncing');
       return false;
