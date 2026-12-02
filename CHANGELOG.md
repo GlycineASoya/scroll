@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- bugfix sync and push notification
 - [7](https://github.com/GlycineASoya/scroll/issues/7) All lists were marked as trashed when Drive was unreachable
 - [7](https://github.com/GlycineASoya/scroll/issues/7) Drive requests failed an hour after sign-in (expired access token)
 - [7](https://github.com/GlycineASoya/scroll/issues/7) Items added from the widget could land in another list after switching
